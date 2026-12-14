@@ -34,6 +34,8 @@ SITE_TORCH = ["torch", "functorch", "torchgen", "sympy", "mpmath", "networkx", "
 SKIP_PY = ("Lib/test/", "Lib/idlelib/", "Lib/site-packages/", "Lib/ensurepip/", "Lib/lib2to3/", "Lib/turtledemo/",
            "include/", "libs/", "Tools/", "conda-meta/", "Scripts/", "share/", "Library/include/", "Library/share/",
            "Library/lib/pkgconfig/", "Library/lib/cmake/", "Library/ssl/", "Library/etc/", "Menu/")
+# build-time settings that conda fills with the install path of the PC that made the package
+BUILD_ONLY = ("Config.sh", "c_rehash.pl")
 SKIP_BLENDER = ("blender.pdb",)  # debug symbols. cycles_kernel_oneapi_aot.dll must stay: blender.exe does not start without it
 BAT = r"""@echo off
 setlocal
@@ -84,7 +86,7 @@ def copy_python(env, dst, torch):
             sys.exit(f"conda package '{name}' is not in {env}")
         for rel in json.load(open(found[0], encoding="utf-8"))["files"]:
             rel = rel.replace("\\", "/")
-            if rel.endswith((".pdb", ".pyc", ".lib", ".h")) or any(rel.startswith(s) for s in SKIP_PY):
+            if rel.endswith((".pdb", ".pyc", ".lib", ".h") + BUILD_ONLY) or any(rel.startswith(s) for s in SKIP_PY):
                 continue
             src = os.path.join(env, rel)
             if os.path.isfile(src):
@@ -109,6 +111,19 @@ def copy_python(env, dst, torch):
         if os.path.basename(d).split("-")[0].lower() in wanted:
             shutil.copytree(d, os.path.join(out_site, os.path.basename(d)))
     return n
+
+
+def home_paths(folder):
+    """Files under folder that mention this PC's user folder; a published package must have none."""
+    user = os.path.basename(os.path.expanduser("~")).lower().encode()
+    hits = []
+    for d, _, fs in os.walk(folder):
+        for f in fs:
+            p = os.path.join(d, f)
+            with open(p, "rb") as h:
+                if user in h.read().lower():
+                    hits.append(os.path.relpath(p, folder))
+    return hits
 
 
 def copy_blender(src, dst):
@@ -172,6 +187,9 @@ def main():
         f.write(README.format(version=version, torch=note))
     for f in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         shutil.copy2(os.path.join(HERE, f), dist)
+    hits = [h for sub in ("app", "python") for h in home_paths(os.path.join(dist, sub))]
+    if hits:
+        sys.exit("these files contain this PC's user folder name, remove them before publishing:\n  " + "\n  ".join(hits))
     print(f"total    {size_mb(dist):7.0f} MB  -> {dist}")
 
 
