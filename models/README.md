@@ -1,6 +1,6 @@
 # Optional models
 
-Motion Refine works without anything in this folder. Two extra steps use network weights
+Lissom Motion Refine works without anything in this folder. Two extra steps use network weights
 published by their authors. The weights are **not part of this repository**: their code is
 openly licensed, but the weights were trained on research datasets and no licence is stated
 for the weight files themselves. Get them from the authors and check that their terms and the

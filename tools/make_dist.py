@@ -2,8 +2,8 @@
 
 The folder runs on a PC that has neither Python nor Blender installed:
 
-    Motion Refine v<version>/
-        Motion Refine.bat  start here
+    Lissom Motion Refine v<version>/
+        Lissom Motion Refine.bat  start here
         app/               the program (a copy of this project's code and models)
         python/            a small Python with numpy, tkinter, OpenGL, Pillow and MuJoCo
         blender/           Blender, used in the background to read and write FBX
@@ -50,9 +50,9 @@ if not exist "%~dp0python\pythonw.exe" (
 )
 start "" "%~dp0python\pythonw.exe" "%~dp0app\gui.py" %*
 """
-README = """Motion Refine v{version}
+README = """Lissom Motion Refine v{version}
 
-Start: double-click "Motion Refine.bat". Nothing needs to be installed.
+Start: double-click "Lissom Motion Refine.bat". Nothing needs to be installed.
        Do not run it from inside a zip file: unpack the whole folder first.
 
 Folders
@@ -63,7 +63,7 @@ Folders
 Requirements: Windows 10/11 64-bit, a graphics card that supports OpenGL 3.3 or later
 {torch}
 Licences
-  Motion Refine: GPL-3.0-or-later (LICENSE, THIRD_PARTY_NOTICES.md)
+  Lissom Motion Refine: GPL-3.0-or-later (LICENSE, THIRD_PARTY_NOTICES.md)
   Blender: GPL (blender/license, blender/copyright.txt)
   Python:  PSF License (python/LICENSE_PYTHON.txt)
   Other libraries: the *.dist-info folders under python/Lib/site-packages
@@ -133,7 +133,7 @@ def main():
     a = ap.parse_args()
 
     version = open(os.path.join(HERE, "VERSION"), encoding="utf-8").read().strip()
-    dist = os.path.join(a.out, f"Motion Refine v{version}")
+    dist = os.path.join(a.out, f"Lissom Motion Refine v{version}")
     env = sys.prefix
     blender = os.environ.get("BLENDER_EXE") or refine.find_blender()
     if not blender:
@@ -161,7 +161,7 @@ def main():
         print(f"python   {size_mb(os.path.join(dist, 'python')):7.0f} MB  (from {env})")
         copy_blender(os.path.dirname(blender), os.path.join(dist, "blender"))
         print(f"blender  {size_mb(os.path.join(dist, 'blender')):7.0f} MB  (from {os.path.dirname(blender)})")
-    with open(os.path.join(dist, "Motion Refine.bat"), "w", encoding="ascii", newline="\r\n") as f:
+    with open(os.path.join(dist, "Lissom Motion Refine.bat"), "w", encoding="ascii", newline="\r\n") as f:
         f.write(BAT)
     note = "" if a.torch else ("\nThis package does not include PyTorch. The AI filter runs on the CPU and is slow,\n"
                                "and the motion prior is not available (it is skipped).\n")

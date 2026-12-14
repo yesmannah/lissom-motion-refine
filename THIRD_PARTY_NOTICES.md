@@ -1,6 +1,6 @@
 # Third-party notices
 
-Motion Refine is licensed under the GNU General Public License, version 3 or later (see LICENSE).
+Lissom Motion Refine is licensed under the GNU General Public License, version 3 or later (see LICENSE).
 It uses or builds on the following work.
 
 ## Methods re-implemented in this repository

@@ -1,10 +1,10 @@
-# Motion Refine
+# Lissom Motion Refine
 
 A Windows desktop tool that cleans up motion-capture animation: it removes jitter and pops,
 stops feet from sliding, and loosens frozen fingers, without stretching bones or inventing new
 poses. Open a motion file, compare the original and the refined motion side by side, and export.
 
-![Motion Refine](docs/screenshot.png)
+![Lissom Motion Refine](docs/screenshot.png)
 
 ## What it does
 
@@ -28,7 +28,7 @@ Reads `.fbx .bvh .glb .gltf .dae .blend`, writes `.fbx .bvh .glb .gltf .dae`.
 ## Download
 
 Packaged builds are on the Releases page. Unpack the whole folder and double-click
-`Motion Refine.bat`. Nothing needs to be installed: the package carries its own Python and
+`Lissom Motion Refine.bat`. Nothing needs to be installed: the package carries its own Python and
 Blender (about 900 MB unpacked).
 
 Requirements: Windows 10/11 64-bit, a graphics card with OpenGL 3.3 or later.
@@ -43,7 +43,7 @@ Requirements: Windows 10/11 64-bit, a graphics card with OpenGL 3.3 or later.
        conda activate mocap
        pip install -r requirements.txt
 
-3. Start `Motion Refine.bat`, or:
+3. Start `Lissom Motion Refine.bat`, or:
 
        python gui.py [motion.fbx]
 
@@ -57,7 +57,7 @@ A small synthetic test clip is in `test_data/noisy.fbx` (made by `tools/make_tes
 ## Build a package
 
 `Build Release.bat` (or `python tools/make_dist.py`) copies the program, the conda environment's
-Python and the installed Blender into `../Release/Motion Refine v<VERSION>/`. Add `--no-models`
+Python and the installed Blender into `../Release/Lissom Motion Refine v<VERSION>/`. Add `--no-models`
 to leave the optional network weights out of a package you publish.
 
 ## Layout
@@ -84,6 +84,6 @@ to leave the optional network weights out of a package you publish.
 
 Copyright (C) 2026 yesmannah
 
-Motion Refine is free software under the [GNU General Public License v3.0 or later](LICENSE).
+Lissom Motion Refine is free software under the [GNU General Public License v3.0 or later](LICENSE).
 Credits and the licences of what it builds on are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

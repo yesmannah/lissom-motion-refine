@@ -269,7 +269,7 @@ class Clip:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("Motion Refine" + (f"  v{VERSION}" if VERSION else ""))
+        root.title("Lissom Motion Refine" + (f"  v{VERSION}" if VERSION else ""))
         try:
             root.iconbitmap(default=os.path.join(HERE, "icon.ico"))  # this window and every dialog it opens
         except tk.TclError:
@@ -434,7 +434,7 @@ class App:
     def new_scene(self):
         """Back to the empty window. The option settings stay as they are."""
         if self.busy:
-            return messagebox.showinfo("Motion Refine", "Try again when the current job has finished.")
+            return messagebox.showinfo("Lissom Motion Refine", "Try again when the current job has finished.")
         if self.clip is None:
             return
         ask = ("The refined result has not been exported yet.\nStart over without exporting?" if self.unsaved()
@@ -502,8 +502,8 @@ class App:
         files = [f for f in files if f not in keep]
         size = sum(os.path.getsize(f) for f in files) / 1e6
         if not files:
-            return messagebox.showinfo("Motion Refine", "There are no temporary files to clear.")
-        if not messagebox.askyesno("Motion Refine", f"Clear {len(files)} temporary files ({size:.0f} MB)?\n\n"
+            return messagebox.showinfo("Lissom Motion Refine", "There are no temporary files to clear.")
+        if not messagebox.askyesno("Lissom Motion Refine", f"Clear {len(files)} temporary files ({size:.0f} MB)?\n\n"
                                    "These are display data of loaded files and refined results that were not exported. "
                                    "Source files and exported files are not touched. Data of the file that is open now is kept."):
             return
@@ -734,9 +734,9 @@ class App:
     def dropped(self, files):
         fbx = [f for f in files if f.lower().endswith(IMPORT_TYPES)]
         if not fbx:
-            return messagebox.showinfo("Motion Refine", "Supported formats: " + ", ".join(IMPORT_TYPES))
+            return messagebox.showinfo("Lissom Motion Refine", "Supported formats: " + ", ".join(IMPORT_TYPES))
         if self.busy:
-            return messagebox.showinfo("Motion Refine", "Drop it again when the current job has finished.")
+            return messagebox.showinfo("Lissom Motion Refine", "Drop it again when the current job has finished.")
         if len(fbx) > 1:
             self.say(f"Opening only the first of several files: {os.path.basename(fbx[0])}")
         self.open_input(os.path.normpath(fbx[0]))
@@ -907,14 +907,14 @@ class App:
         if self.busy:
             return
         if not os.path.isfile(path):
-            messagebox.showerror("Motion Refine", "The file could not be found.")
+            messagebox.showerror("Lissom Motion Refine", "The file could not be found.")
             return
         if self.unsaved() and not messagebox.askyesno(
-                "Motion Refine", "The refined result has not been exported yet.\nOpen another file without exporting?"):
+                "Lissom Motion Refine", "The refined result has not been exported yet.\nOpen another file without exporting?"):
             return
         blender = refine.find_blender()
         if not blender:
-            messagebox.showerror("Motion Refine", "Blender was not found.")
+            messagebox.showerror("Lissom Motion Refine", "Blender was not found.")
             return
         if not keep:
             for key in ("fps_as", "fps_to", "start_at"):
@@ -940,7 +940,7 @@ class App:
             clip = Clip(data)
         except Exception as e:
             self.file_label.configure(text="Could not load the file.")
-            return messagebox.showerror("Motion Refine", f"The motion cannot be displayed. {e}")
+            return messagebox.showerror("Lissom Motion Refine", f"The motion cannot be displayed. {e}")
         same = self.clip is not None and self.clip.F == clip.F and clip.refined
         self.clip = clip
         self.playing = False
@@ -1624,11 +1624,11 @@ class App:
             return
         inp = self.v["input"].get().strip('" ')
         if not os.path.isfile(inp) or self.clip is None or not self.key:
-            messagebox.showerror("Motion Refine", "Open a motion file first.")
+            messagebox.showerror("Lissom Motion Refine", "Open a motion file first.")
             return
         blender = refine.find_blender()
         if not blender:
-            messagebox.showerror("Motion Refine", "Blender was not found.")
+            messagebox.showerror("Lissom Motion Refine", "Blender was not found.")
             return
         cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "--python",
                os.path.join(HERE, "blender_entry.py"), "--", *self.arguments(), *self.frame_args(), *self.range_args()]
@@ -1654,7 +1654,7 @@ class App:
             return
         done_on = self.refined_range
         if done_on and not (done_on[0] <= self.range[0] and self.range[1] <= done_on[1]):
-            return messagebox.showinfo("Motion Refine", "The current range contains frames that were not refined.\n"
+            return messagebox.showinfo("Lissom Motion Refine", "The current range contains frames that were not refined.\n"
                                                 "Run refine again, then export.")
         stem, ext = os.path.splitext(os.path.basename(inp))
         ext = ext.lower() if ext.lower() in EXPORT_TYPES else ".fbx"
@@ -1665,9 +1665,9 @@ class App:
             return
         out = os.path.normpath(out)
         if os.path.abspath(out) == os.path.abspath(inp):
-            return messagebox.showerror("Motion Refine", "The source file cannot be overwritten. Choose another name.")
+            return messagebox.showerror("Lissom Motion Refine", "The source file cannot be overwritten. Choose another name.")
         if not out.lower().endswith(EXPORT_TYPES):
-            return messagebox.showerror("Motion Refine", "Export formats: " + ", ".join(EXPORT_TYPES))
+            return messagebox.showerror("Lissom Motion Refine", "Export formats: " + ", ".join(EXPORT_TYPES))
         cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "--python",
                os.path.join(HERE, "blender_entry.py"), "--", inp, out, "--apply", self.result,
                *self.frame_args(), *self.range_args()]
@@ -1691,7 +1691,7 @@ class App:
         if self.busy or not blender:
             return
         if not (os.path.isfile(inp) and os.path.isfile(out) and inp.lower().endswith(".fbx") and out.lower().endswith(".fbx")):
-            messagebox.showerror("Motion Refine", "Compare in Blender needs an exported FBX. Export first.")
+            messagebox.showerror("Lissom Motion Refine", "Compare in Blender needs an exported FBX. Export first.")
             return
         name = os.path.splitext(os.path.basename(out))[0] + "_compare"
         blend = os.path.join(os.path.dirname(out), name + ".blend")
@@ -1704,9 +1704,9 @@ class App:
         """A small window for the frame settings of the open file."""
         clip = self.clip
         if self.busy:
-            return messagebox.showinfo("Motion Refine", "Try again when the current job has finished.")
+            return messagebox.showinfo("Lissom Motion Refine", "Try again when the current job has finished.")
         if clip is None:
-            return messagebox.showinfo("Motion Refine", "Open a motion file first.")
+            return messagebox.showinfo("Lissom Motion Refine", "Open a motion file first.")
         k, v = self.k, self.v
         win = tk.Toplevel(self.root, bg=theme.C["bg"])
         win.title("Frame Settings")
@@ -2014,7 +2014,7 @@ def main():
     except Exception:
         pass
     try:  # an identity of its own, so that the taskbar shows the program's icon and not Python's
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MocapRefine.MotionRefine")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Lissom.MotionRefine")
     except Exception:
         pass
     root = tk.Tk()
