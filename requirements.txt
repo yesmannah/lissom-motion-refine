@@ -1,0 +1,7 @@
+numpy>=1.23,<2
+pillow
+glfw
+PyOpenGL
+mujoco>=3
+# optional: GPU for the AI filter, and the motion prior
+# torch
