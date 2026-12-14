@@ -165,6 +165,9 @@ def main():
         f.write(BAT)
     note = "" if a.torch else ("\nThis package does not include PyTorch. The AI filter runs on the CPU and is slow,\n"
                                "and the motion prior is not available (it is skipped).\n")
+    if a.no_models:
+        note = ("\nThis package does not include the optional network weights. Without them the AI filter\n"
+                "uses the classic filter and the motion prior is skipped. See app/models/README.md.\n")
     with open(os.path.join(dist, "README.txt"), "w", encoding="utf-8-sig", newline="\r\n") as f:
         f.write(README.format(version=version, torch=note))
     for f in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
