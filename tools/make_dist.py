@@ -1,9 +1,9 @@
-"""Builds the folder that is handed to other people: python tools/make_dist.py [--out DIR] [--torch]
+"""Builds the folder that is handed to other people: python tools/make_dist.py [--out DIR] [--torch] [--package]
 
 The folder runs on a PC that has neither Python nor Blender installed:
 
     Lissom Motion Refine v<version>/
-        Lissom Motion Refine.bat  start here
+        Lissom Motion Refine.exe  start here
         app/               the program (a copy of this project's code and models)
         python/            a small Python with numpy, tkinter, OpenGL, Pillow and MuJoCo
         blender/           Blender, used in the background to read and write FBX
@@ -11,6 +11,10 @@ The folder runs on a PC that has neither Python nor Blender installed:
 Everything is copied from this machine (the conda environment that runs the program here, and
 the installed Blender); nothing is downloaded. To update a copy that is already out there, replace
 its app/ folder: python/ and blender/ only change when a library does.
+
+--package also writes, next to the folder, the two files that are published: a zip of the folder and
+a setup program (Lissom.Motion.Refine.v<version>.Setup.exe) that installs it with shortcuts and an
+uninstaller. The .exe files are compiled from tools/*.cs with the C# compiler that is part of Windows.
 
 --torch also copies PyTorch (several GB). Without it the AI filter runs in numpy on the CPU and the
 motion prior is unavailable.
@@ -20,7 +24,10 @@ import glob
 import json
 import os
 import shutil
+import struct
+import subprocess
 import sys
+import zipfile
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = ["gui.py", "refine.py", "blender_entry.py", "blender_io.py", "glview.py", "mannequin.py", "theme.py", "icon.ico", "VERSION"]
@@ -37,24 +44,10 @@ SKIP_PY = ("Lib/test/", "Lib/idlelib/", "Lib/site-packages/", "Lib/ensurepip/", 
 # build-time settings that conda fills with the install path of the PC that made the package
 BUILD_ONLY = ("Config.sh", "c_rehash.pl")
 SKIP_BLENDER = ("blender.pdb",)  # debug symbols. cycles_kernel_oneapi_aot.dll must stay: blender.exe does not start without it
-BAT = r"""@echo off
-setlocal
-rem Use only what is in this folder, whatever else is installed on the PC.
-set "PYTHONHOME="
-set "PYTHONPATH="
-set "PYTHONNOUSERSITE=1"
-set "BLENDER_EXE=%~dp0blender\blender.exe"
-set "MOCAP_REFINE_PYTHON=%~dp0python\python.exe"
-if not exist "%~dp0python\pythonw.exe" (
-  echo python\pythonw.exe is missing. Unpack the whole folder before starting.
-  pause
-  exit /b 1
-)
-start "" "%~dp0python\pythonw.exe" "%~dp0app\gui.py" %*
-"""
+CSC = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe")
 README = """Lissom Motion Refine v{version}
 
-Start: double-click "Lissom Motion Refine.bat". Nothing needs to be installed.
+Start: double-click "Lissom Motion Refine.exe". Nothing else needs to be installed.
        Do not run it from inside a zip file: unpack the whole folder first.
 
 Folders
@@ -113,6 +106,45 @@ def copy_python(env, dst, torch):
     return n
 
 
+def compile_cs(source, out, version):
+    """Compiles tools/<source> into the Windows program out, with the program's icon."""
+    tools = os.path.join(HERE, "tools")
+    code = open(os.path.join(tools, source), encoding="utf-8").read().replace("@VERSION@", version)
+    out = os.path.abspath(out)  # csc reads a path that starts with a slash as an option
+    tmp = out + ".cs"
+    with open(tmp, "w", encoding="utf-8-sig") as f:
+        f.write(code)
+    try:
+        r = subprocess.run([CSC, "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu", "/out:" + out,
+                            "/win32icon:" + os.path.join(HERE, "icon.ico"),
+                            "/win32manifest:" + os.path.join(tools, "app.manifest"),
+                            "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:System.IO.Compression.dll",
+                            "/r:Microsoft.CSharp.dll", tmp], capture_output=True, text=True,
+                           encoding="mbcs", errors="replace")
+    finally:
+        os.remove(tmp)
+    if r.returncode:
+        sys.exit(f"{source} did not compile:\n{r.stdout}{r.stderr}")
+
+
+def package(dist, version):
+    """Writes the zip of the folder and the setup program next to it; returns their paths."""
+    base = os.path.join(os.path.dirname(dist), f"Lissom.Motion.Refine.v{version}")
+    zip_path, setup = base + ".win64.zip", base + ".Setup.exe"
+    top = os.path.basename(dist)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for d, _, fs in os.walk(dist):
+            for f in fs:
+                p = os.path.join(d, f)
+                z.write(p, top + "/" + os.path.relpath(p, dist).replace("\\", "/"))
+    compile_cs("installer.cs", setup, version)
+    # the setup program finds the zip by the 16 bytes at its own end (see installer.cs)
+    with open(setup, "ab") as out, open(zip_path, "rb") as z:
+        shutil.copyfileobj(z, out, 1 << 20)
+        out.write(struct.pack("<q", os.path.getsize(zip_path)) + b"LISSOMPK")
+    return zip_path, setup
+
+
 def home_paths(folder):
     """Files under folder that mention this PC's user folder; a published package must have none."""
     user = os.path.basename(os.path.expanduser("~")).lower().encode()
@@ -145,6 +177,7 @@ def main():
     ap.add_argument("--no-models", action="store_true",
                     help="leave out the third-party network weights (for a package that is published)")
     ap.add_argument("--app-only", action="store_true", help="only refresh app/ in an existing folder")
+    ap.add_argument("--package", action="store_true", help="also write the zip and the setup program")
     a = ap.parse_args()
 
     version = open(os.path.join(HERE, "VERSION"), encoding="utf-8").read().strip()
@@ -176,8 +209,7 @@ def main():
         print(f"python   {size_mb(os.path.join(dist, 'python')):7.0f} MB  (from {env})")
         copy_blender(os.path.dirname(blender), os.path.join(dist, "blender"))
         print(f"blender  {size_mb(os.path.join(dist, 'blender')):7.0f} MB  (from {os.path.dirname(blender)})")
-    with open(os.path.join(dist, "Lissom Motion Refine.bat"), "w", encoding="ascii", newline="\r\n") as f:
-        f.write(BAT)
+    compile_cs("launcher.cs", os.path.join(dist, "Lissom Motion Refine.exe"), version)
     note = "" if a.torch else ("\nThis package does not include PyTorch. The AI filter runs on the CPU and is slow,\n"
                                "and the motion prior is not available (it is skipped).\n")
     if a.no_models:
@@ -188,9 +220,15 @@ def main():
     for f in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         shutil.copy2(os.path.join(HERE, f), dist)
     hits = [h for sub in ("app", "python") for h in home_paths(os.path.join(dist, sub))]
+    exe = open(os.path.join(dist, "Lissom Motion Refine.exe"), "rb").read().lower()
+    if os.path.basename(os.path.expanduser("~")).lower().encode() in exe:
+        hits.append("Lissom Motion Refine.exe")
     if hits:
         sys.exit("these files contain this PC's user folder name, remove them before publishing:\n  " + "\n  ".join(hits))
     print(f"total    {size_mb(dist):7.0f} MB  -> {dist}")
+    if a.package:
+        for p in package(dist, version):
+            print(f"         {os.path.getsize(p) / 1e6:7.0f} MB  -> {p}")
 
 
 if __name__ == "__main__":

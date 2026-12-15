@@ -27,9 +27,15 @@ Reads `.fbx .bvh .glb .gltf .dae .blend`, writes `.fbx .bvh .glb .gltf .dae`.
 
 ## Download
 
-Packaged builds are on the Releases page. Unpack the whole folder and double-click
-`Lissom Motion Refine.bat`. Nothing needs to be installed: the package carries its own Python and
-Blender (about 900 MB unpacked).
+Packaged builds are on the Releases page, in two forms:
+
+- `Lissom.Motion.Refine.v<version>.Setup.exe` installs the program for your Windows account (no
+  administrator rights), with a Start menu and desktop shortcut and an entry in "Installed apps".
+- `Lissom.Motion.Refine.v<version>.win64.zip` needs no installation: unpack the whole folder and
+  double-click `Lissom Motion Refine.exe`.
+
+Both carry their own Python and Blender (about 900 MB on disk). The files are not code-signed, so
+Windows SmartScreen asks once before it runs them: choose "More info", then "Run anyway".
 
 Requirements: Windows 10/11 64-bit, a graphics card with OpenGL 3.3 or later.
 
@@ -58,7 +64,9 @@ A small synthetic test clip is in `test_data/noisy.fbx` (made by `tools/make_tes
 
 `Build Release.bat` (or `python tools/make_dist.py`) copies the program, the conda environment's
 Python and the installed Blender into `../Release/Lissom Motion Refine v<VERSION>/`. Add `--no-models`
-to leave the optional network weights out of a package you publish.
+to leave the optional network weights out of a package you publish, and `--package` to also write
+the zip and the setup program. The `.exe` files are compiled from `tools/launcher.cs` and
+`tools/installer.cs` with the C# compiler that is part of Windows.
 
 ## Layout
 
