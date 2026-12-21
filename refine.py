@@ -1,4 +1,5 @@
 """Launcher: python refine.py input.fbx [output.fbx] [options]
+       python refine.py motion.npz [output.npz] [options]   (shared skeleton-motion format, no Blender)
 
 Runs the refinement inside a headless Blender, which handles the FBX files.
 Set BLENDER_EXE to pick a specific Blender.
@@ -21,6 +22,8 @@ def find_blender():
     if exe:
         return exe
     found = sorted(glob.glob(r"C:\Program Files\Blender Foundation\*\blender.exe"), reverse=True)
+    # Blender 3.6 first: the version the package ships and the other Character Studio tools use
+    found.sort(key=lambda p: "Blender 3.6" not in p)
     return found[0] if found else None
 
 
@@ -45,4 +48,10 @@ def run_blender(script, args):
 
 if __name__ == "__main__":
     args = sys.argv[1:] or ["--help"]
+    if args[0].lower().endswith(".npz"):
+        # a motion file in the shared format: refined right here, no Blender needed
+        sys.path.insert(0, HERE)
+        import motion_entry
+        motion_entry.main(args)
+        sys.exit(0)
     sys.exit(run_blender(os.path.join(HERE, "blender_entry.py"), args))

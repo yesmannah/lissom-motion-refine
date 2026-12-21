@@ -150,8 +150,13 @@ def find_torch_python(module="torch"):
     # A packaged copy carries its own Python next to the program folder; it comes first so that the
     # program behaves the same on every machine.
     cands = [os.path.join(os.path.dirname(here), "python", exe), os.environ.get("MOCAP_REFINE_PYTHON")]
-    for base in ("miniconda3", "anaconda3", "miniforge3"):
-        cands.append(os.path.join(home, base, "envs", "mocap", exe))
+    # Lissom's own environment first; then Vivo VideoMocap's engine Python, which has PyTorch with CUDA.
+    for name in ("lissom", "mocap"):
+        for base in ("miniconda3", "anaconda3", "miniforge3"):
+            cands.append(os.path.join(home, base, "envs", name, exe))
+    workspace = os.path.dirname(os.path.dirname(here))
+    for vivo in ("Vivo_VideoMocap", "Vivo-VideoMocap"):
+        cands.append(os.path.join(workspace, vivo, "engine", "env", exe))
     for c in cands:
         if c and os.path.isfile(c):
             try:

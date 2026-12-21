@@ -43,10 +43,11 @@ Requirements: Windows 10/11 64-bit, a graphics card with OpenGL 3.3 or later.
 
 1. Install [Blender 3.6](https://www.blender.org/download/lts/3-6/). It is used in the background
    to read and write the motion files. Set `BLENDER_EXE` if it is not in the default location.
-2. Create a Python 3.10 environment named `mocap`:
+2. Create a Python 3.10 environment named `lissom` (its own: Vivo VideoMocap's engine uses `mocap`).
+   With Miniconda, `-c conda-forge --override-channels` avoids the Anaconda channels:
 
-       conda create -n mocap python=3.10 tk
-       conda activate mocap
+       conda create -n lissom -c conda-forge --override-channels python=3.10 tk
+       conda activate lissom
        pip install -r requirements.txt
 
 3. Start `Lissom Motion Refine.bat`, or:
@@ -56,7 +57,12 @@ Requirements: Windows 10/11 64-bit, a graphics card with OpenGL 3.3 or later.
 Without the window:
 
     python refine.py input.fbx output.fbx [options]
+    python refine.py motion.npz output.npz [options]
     python refine.py --help
+
+A `.npz` is a motion file in the skeleton-motion format shared with Vivo VideoMocap and the other Character
+Studio tools (joint names and parents, rest and posed matrices, a Z-up world in metres, fps; see
+`motion_entry.py`). It is refined without Blender, and only needs numpy.
 
 A small synthetic test clip is in `test_data/noisy.fbx` (made by `tools/make_test_fbx.py`).
 
@@ -73,7 +79,8 @@ the zip and the setup program. The `.exe` files are compiled from `tools/launche
 | Path | Contents |
 | --- | --- |
 | `gui.py`, `theme.py`, `glview.py`, `mannequin.py` | the window, its look, the OpenGL viewport |
-| `refine.py` | command-line launcher; starts Blender in the background |
+| `refine.py` | command-line launcher; starts Blender in the background (or, for a `.npz`, refines it directly) |
+| `cli.py`, `motion_entry.py` | the command-line options; refining a motion `.npz` in the shared format |
 | `blender_entry.py`, `blender_io.py` | the part that runs inside Blender: import, sampling, export |
 | `core/` | the refinement pipeline in numpy (no Blender needed) |
 | `tools/` | packaging, icon, test clip, weight conversion |

@@ -30,7 +30,7 @@ import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-APP = ["gui.py", "refine.py", "blender_entry.py", "blender_io.py", "glview.py", "mannequin.py", "theme.py", "icon.ico", "VERSION"]
+APP = ["gui.py", "refine.py", "cli.py", "blender_entry.py", "motion_entry.py", "blender_io.py", "glview.py", "mannequin.py", "theme.py", "icon.ico", "VERSION"]
 APP_DIRS = ["core", "tools"]
 # conda packages that make up a working Python with tkinter
 CONDA = ["python", "tk", "libffi", "openssl", "libsqlite", "bzip2", "liblzma", "libzlib", "zlib", "libexpat",

@@ -1,10 +1,16 @@
 @echo off
 setlocal
-set "PYW=%USERPROFILE%\miniconda3\envs\mocap\pythonw.exe"
-if not exist "%PYW%" set "PYW=%USERPROFILE%\anaconda3\envs\mocap\pythonw.exe"
-if not exist "%PYW%" set "PYW=%USERPROFILE%\miniforge3\envs\mocap\pythonw.exe"
-if not exist "%PYW%" (
-  echo The conda environment "mocap" was not found. It needs Python with numpy and tkinter.
+rem Starts Lissom Motion Refine with its own conda environment "lissom" (older setups: "mocap").
+for %%E in (lissom mocap) do (
+  for %%B in (miniconda3 anaconda3 miniforge3) do (
+    if not defined PYW if exist "%USERPROFILE%\%%B\envs\%%E\pythonw.exe" set "PYW=%USERPROFILE%\%%B\envs\%%E\pythonw.exe"
+  )
+)
+if not defined PYW (
+  echo The conda environment "lissom" was not found. It needs Python 3.10 with numpy and tkinter:
+  echo   conda create -n lissom python=3.10 tk
+  echo   conda activate lissom
+  echo   pip install -r requirements.txt
   pause
   exit /b 1
 )
