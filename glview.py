@@ -15,30 +15,34 @@ MESH_VS = """
 layout(location = 0) in vec3 pos;
 layout(location = 1) in vec3 nrm;
 uniform mat4 view, proj;
-out vec3 n_cam;
-out vec3 p_cam;
+out vec3 v_normal;
+out vec3 v_position;
 void main() {
-    vec4 p = view * vec4(pos, 1.0);
-    p_cam = p.xyz;
-    n_cam = mat3(view) * nrm;
-    gl_Position = proj * p;
+    v_normal = nrm;
+    v_position = pos;
+    gl_Position = proj * view * vec4(pos, 1.0);
 }
 """
+# lit as in Vivo VideoMocap (vivo_mocap/gl.py), whose Y axis is this program's Z
 MESH_FS = """
 #version 330 core
-in vec3 n_cam;
-in vec3 p_cam;
+in vec3 v_normal;
+in vec3 v_position;
 uniform vec3 colour;
+uniform vec3 eye;
 uniform float alpha;
 out vec4 frag;
 void main() {
-    vec3 n = normalize(n_cam);
-    if (!gl_FrontFacing) n = -n;
-    vec3 v = normalize(-p_cam);
-    float key = max(dot(n, normalize(vec3(0.35, 0.55, 0.75))), 0.0);
-    float fill = max(dot(n, normalize(vec3(-0.6, 0.2, 0.5))), 0.0);
-    float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    vec3 c = colour * (0.32 + 0.62 * key + 0.18 * fill) + vec3(0.10) * rim;
+    vec3 n = normalize(v_normal);
+    vec3 to_eye = normalize(eye - v_position);
+    if (dot(n, to_eye) < 0.0) n = -n;
+    vec3 key_dir = normalize(vec3(0.4, -0.5, 0.9));
+    // clamp before pow: pow of a (rounding) negative base is undefined and shows as coloured blotches
+    float key = clamp(dot(n, key_dir), 0.0, 1.0);
+    float fill = clamp(dot(n, to_eye), 0.0, 1.0);
+    float rim = pow(clamp(1.0 - fill, 0.0, 1.0), 3.0);
+    float spec = pow(clamp(dot(n, normalize(key_dir + to_eye)), 0.0, 1.0), 40.0) * 0.18;
+    vec3 c = colour * (0.22 + 0.55 * key + 0.28 * fill) + vec3(spec) + rim * 0.18 * vec3(0.6, 0.8, 1.0);
     frag = vec4(c, alpha);
 }
 """
@@ -159,6 +163,7 @@ class Renderer:
         GL.glEnable(GL.GL_SCISSOR_TEST)
         GL.glScissor(x0, h - y1, x1 - x0, y1 - y0)
         self.view = np.ascontiguousarray(view.T, dtype=np.float32)
+        self.eye = -view[:3, :3].T @ view[:3, 3]
         self.proj = np.ascontiguousarray(proj.T, dtype=np.float32)
 
     def _camera(self, prog):
@@ -166,17 +171,38 @@ class Renderer:
         GL.glUniformMatrix4fv(GL.glGetUniformLocation(prog, "view"), 1, False, self.view)
         GL.glUniformMatrix4fv(GL.glGetUniformLocation(prog, "proj"), 1, False, self.proj)
 
-    def mesh(self, verts, normals, colour, alpha=1.0):
+    def mesh(self, verts, normals, colour, alpha=1.0, flat=False):
         data = np.empty((self.n_vert, 6), dtype=np.float32)
         data[:, :3], data[:, 3:] = verts, normals
         self._camera(self.mesh_prog)
         GL.glUniform3f(GL.glGetUniformLocation(self.mesh_prog, "colour"), *colour)
+        GL.glUniform3f(GL.glGetUniformLocation(self.mesh_prog, "eye"), *self.eye)
         GL.glUniform1f(GL.glGetUniformLocation(self.mesh_prog, "alpha"), alpha)
         GL.glBindVertexArray(self.mesh_vao)
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.mesh_vbo)
         GL.glBufferSubData(GL.GL_ARRAY_BUFFER, 0, data.nbytes, data)
-        GL.glDrawElements(GL.GL_TRIANGLES, self.n_index, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+        draw = lambda: GL.glDrawElements(GL.GL_TRIANGLES, self.n_index, GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+        if alpha < 1 and not flat:  # see-through: only its front, and only where it differs from what is there already
+            GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+            GL.glPolygonOffset(1.0, 2.0)
+            GL.glColorMask(False, False, False, False)
+            draw()
+            GL.glColorMask(True, True, True, True)
+            GL.glDepthFunc(GL.GL_LEQUAL)
+            draw()
+            GL.glDepthFunc(GL.GL_LESS)
+            GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+        else:
+            draw()
         GL.glBindVertexArray(0)
+
+    def shadow(self, verts, floor):
+        """The mesh pressed flat onto the floor, dark and see-through."""
+        flat = np.array(verts, dtype=np.float32)
+        flat[:, 2] = floor
+        GL.glDepthMask(False)
+        self.mesh(flat, np.array([0.0, 0.0, 1.0], dtype=np.float32), (0.0, 0.0, 0.0), 0.28, flat=True)
+        GL.glDepthMask(True)
 
     def lines(self, points, colour, width=1.0, strip=False, depth=True):
         pts = np.ascontiguousarray(points, dtype=np.float32).reshape(-1, 3)

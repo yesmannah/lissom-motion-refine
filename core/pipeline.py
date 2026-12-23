@@ -5,10 +5,12 @@ Input `data`:
     parents  [J]            parent index, -1 for a root
     rest     [J, 4, 4]      rest matrices in armature space
     pose     [F, J, 4, 4]   posed matrices in armature space
+    seen     [F, J]         optional: how well the camera saw what sets each joint's rotation, 0..1 (NaN = not known)
     obj      [F, 4, 4]      armature object -> world (Z-up)
     fps      float
 """
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from . import xform as X
 from . import smooth as S
 from . import feet as Ft
@@ -21,7 +23,14 @@ from . import guard as Gd
 DEFAULTS = dict(
     fingers=True,          # relax hands whose fingers were never captured
     finger_motion=1.0,     # strength of the procedural motion on those hands (0 = static)
-    despike=True,          # remove single-frame pops
+    despike=True,          # remove pops: joints that leap away for a moment and back
+    pop_s=0.4,             # longest such leap in seconds
+    seen_low=0.5,          # `seen` at or below this: the frame follows its neighbours, not the capture
+    seen_high=0.85,        # `seen` from here on: the capture is taken as it is
+    unseen_s=1.0,          # stretches unseen for longer keep the capture's own guess
+    unseen_reach_s=0.17,   # how strongly unseen frames are drawn to the movement around them, as a time
+    unseen_spread_s=0.1,   # how far a wrong guess is taken to reach into the frames before and after
+    unseen_odd_deg=30.0,   # a guess this far from the movement around it counts half
     smooth_s=0.25,         # smoothing window in seconds (0 = off)
     smoother="classic",    # "classic" (Savitzky-Golay) or "smoothnet" (learned filter)
     smoothnet_model="h36m",  # which SmoothNet weights: h36m or pw3d, or a path to an .npz
@@ -46,7 +55,7 @@ DEFAULTS = dict(
     vel_thr=0.5,           # max speed for contact, leg lengths per second
     fill_s=0.07,           # close contact gaps shorter than this
     min_contact_s=0.10,    # ignore contacts shorter than this
-    max_fix=0.15,          # largest horizontal correction before re-planting
+    max_fix=0.08,          # largest horizontal correction before re-planting
     pelvis_sigma_s=0.08,   # smoothing of the pelvis reach correction
 )
 
@@ -155,6 +164,142 @@ def capture_noise(P, fps):
     return float(np.median(d4[slow]) / np.sqrt(70) / 1.5 / H)
 
 
+def in_parent(Rw, G, parents):
+    """Local rotations that turn the bones of pose G to the world rotations Rw.
+
+    Goes by how far each bone turns from G, not by Rw alone: in rigs with mirrored (negatively scaled) or unevenly
+    scaled bones the rotation parts of a chain do not multiply up to the pose, and a pose built from them falls apart.
+    """
+    A = G[..., :3, :3]
+    _, R0, _ = X.decompose(G)
+    A1 = Rw @ np.swapaxes(R0, -1, -2) @ A
+    local = np.empty_like(A)
+    for j, p in enumerate(parents):
+        if p < 0:
+            local[:, j] = A1[:, j]
+        elif np.abs(np.linalg.det(A[:, p])).min() > 1e-30:
+            local[:, j] = np.linalg.inv(A1[:, p]) @ A1[:, j]
+        else:  # a parent scaled to nothing
+            local[:, j] = np.swapaxes(Rw[:, p], -1, -2) @ Rw[:, j]
+    M = np.zeros(G.shape)
+    M[..., :3, :3], M[..., 3, 3] = local, 1.0
+    return X.decompose(M)[1]
+
+
+TREMBLE_CLEAN, TREMBLE_ROUGH = 12.0 / 1700, 24.0 / 1700  # sideways sway of feet at their stillest, as a share of body height
+
+
+def foot_tremble(P, fps, legs):
+    """How far a foot still travels within 0.2 s at its calmest moments, as a share of body height; None if unknown.
+
+    capture_noise only sees shaking from one frame to the next. Motion from video often wavers more slowly, over a
+    third of a second, and looks smooth to it. But every foot that carries a body comes to rest now and then, even in
+    a fast dance (under 8 mm in all captures tried), and in a wavering capture none ever does (28 mm and more).
+    """
+    if not legs or len(P) < 12:
+        return None
+    H = float(np.median(np.ptp(P[:, :, 2], axis=1))) or 1.0
+    half = max(1, int(round(0.1 * fps)))
+    calmest = []
+    for part in ("foot", "toe"):
+        joints = [leg[part] for leg in legs.values() if leg[part] is not None]
+        if not joints:
+            continue
+        A = P[:, joints]
+        height = S.gaussian(A[..., 2], 0.1 * fps)
+        low = (height < np.percentile(height, 5) + 0.05 * H)[half:-half]
+        if low.sum() < max(20, fps):
+            continue
+        travel = np.linalg.norm(np.ptp(sliding_window_view(A[..., :2], 2 * half + 1, axis=0), axis=-1), axis=-1)
+        calmest.append(np.percentile(travel[low], 10))
+    return float(min(calmest) / H) if calmest else None
+
+
+def repair_pops(G0, parents, free, fps, longest_s):
+    """Take out short leaps of a joint (tracking errors). Returns the pose and how many leaps there were.
+
+    Done before anything is measured, and however clean the rest is: one wrong frame in a good capture is still wrong.
+    """
+    t, R, s = X.decompose(X.to_local(G0, parents))
+    _, Rw, _ = X.decompose(G0)
+    q = X.continuous(X.mat_to_quat(Rw))
+    longest = max(1, int(round(longest_s * fps)))
+    turn = lambda a, b: np.degrees(2 * np.arccos(np.clip(np.abs(np.sum(q[a] * q[b], -1)), 0, 1)))
+    step = np.zeros(q.shape[:2])
+    step[1:] = np.degrees(2 * np.arccos(np.clip(np.abs(np.sum(q[1:] * q[:-1], -1)), 0, 1)))
+    turned = S.find_pops(step, turn, longest, 360.0 / fps if fps > 45 else 12.0)
+    out = q.copy()
+    for j, a, b in turned:
+        fill = S.bridge(q[:, j], a, b)
+        out[a:b, j] = fill / np.maximum(np.linalg.norm(fill, axis=-1, keepdims=True), 1e-12)
+    P = G0[:, :, :3, 3]
+    H = float(np.median(np.ptp(P, axis=1).max(-1))) or 1.0
+    moving = np.flatnonzero(free)
+    x = t[:, moving]
+    away = lambda a, b: np.linalg.norm(x[a] - x[b], axis=-1)
+    move = np.zeros(x.shape[:2])
+    move[1:] = np.linalg.norm(np.diff(x, axis=0), axis=-1)
+    moved = S.find_pops(move, away, longest, 0.03 * H * min(1.0, 30.0 / fps))
+    for c, a, b in moved:
+        t[a:b, moving[c]] = S.bridge(x[:, c], a, b)
+    if not turned and not moved:
+        return G0, 0
+    Rg = X.quat_to_mat(out)
+    touched = sorted({j for j, _, _ in turned})
+    redone = [j for j, p in enumerate(parents) if j in touched or p in touched]
+    R[:, redone] = in_parent(Rg, G0, parents)[:, redone]
+    # one slip of an arm turns every bone below it: that is one leap, not five
+    starts = sorted([a for _, a, _ in turned] + [a for _, a, _ in moved])
+    count = 1 + sum(b - a > 1 for a, b in zip(starts, starts[1:]))
+    return X.fk(X.compose(t, R, s), parents), count
+
+
+def fill_unseen(G0, parents, seen, fps, cfg):
+    """Lets joints the camera hardly saw follow the movement before and after. Returns the pose and the number of
+    (joint, frame) pairs that were corrected."""
+    seen = np.asarray(seen, float)
+    if seen.shape != G0.shape[:2]:
+        return G0, 0
+    low, high = cfg["seen_low"], max(cfg["seen_high"], cfg["seen_low"] + 1e-6)
+    doubt = np.clip((high - np.where(np.isfinite(seen), seen, high)) / (high - low), 0.0, 1.0)
+    longest, margin = cfg["unseen_s"] * fps, max(4, int(round(0.5 * fps)))
+    t, R, s = X.decompose(X.to_local(G0, parents))
+    _, Rw, _ = X.decompose(G0)
+    q = X.continuous(X.mat_to_quat(Rw))
+    out, touched, changed = q.copy(), [], 0
+    F = len(q)
+    for j in range(q.shape[1]):
+        edges = np.flatnonzero(np.diff(np.r_[0, doubt[:, j] > 0.05, 0]))
+        for a, b in zip(edges[::2], edges[1::2]):
+            if b - a > longest or a < 3 or b > F - 3:  # nothing to lean on, or too long to guess
+                continue
+            lo, hi = max(0, a - margin), min(F, b + margin)
+            here = np.zeros(hi - lo)
+            here[a - lo:b - lo] = doubt[a:b, j]
+            # a capture that smooths over time carries a wrong guess into the seen frames on both sides
+            near = np.maximum(here, np.minimum(1.0, S.gaussian(here[:, None], cfg["unseen_spread_s"] * fps)[:, 0] * 1.5)) \
+                if cfg["unseen_spread_s"] > 0 else here
+            trust = np.maximum((1.0 - near) ** 2, 0.02)
+            w, stiff = trust, (cfg["unseen_reach_s"] * fps) ** 4 * 0.02
+            for _ in range(4):
+                y = S.lean(q[lo:hi, j], w, stiff)
+                y /= np.maximum(np.linalg.norm(y, axis=-1, keepdims=True), 1e-12)
+                # the further a guess is from the movement around it, the less it is believed
+                away = np.degrees(2 * np.arccos(np.clip(np.abs(np.sum(y * q[lo:hi, j], -1)), 0, 1)))
+                w = trust / (1.0 + near * (away / cfg["unseen_odd_deg"]) ** 2)
+            mix = S.gaussian(near[:, None], 0.03 * fps)
+            y = q[lo:hi, j] + mix * (y - q[lo:hi, j])
+            out[lo:hi, j] = y / np.maximum(np.linalg.norm(y, axis=-1, keepdims=True), 1e-12)
+            q[lo:hi, j] = out[lo:hi, j]  # stretches close to each other build on one another
+            touched.append(j)
+            changed += int(b - a)
+    if not touched:
+        return G0, 0
+    redone = [j for j, p in enumerate(parents) if j in touched or p in touched]
+    R[:, redone] = in_parent(X.quat_to_mat(out), G0, parents)[:, redone]
+    return X.fk(X.compose(t, R, s), parents), changed
+
+
 def metrics(P, fps, legs, info):
     """Quality numbers from world joint positions P (F, J, 3), in scene units."""
     acc = (P[2:] - 2 * P[1:-1] + P[:-2]) * fps * fps
@@ -187,14 +332,33 @@ def run(data, cfg=None, analyze_only=False, log=print, stage=lambda name: None):
     G0, obj, fps = data["pose"], data["obj"], float(data["fps"])
     F, J = G0.shape[:2]
     L0 = X.to_local(G0, parents)
+    captured = G0
+    pops = 0
+    if cfg["despike"] and not analyze_only:
+        G0, pops = repair_pops(G0, parents, travelling(L0, names, parents, obj, cfg), fps, cfg["pop_s"])
+        if pops:
+            L0 = X.to_local(G0, parents)
+            log(f"pops: {pops} moments where a joint leapt away and back were bridged")
+    unseen = 0
+    if data.get("seen") is not None and not analyze_only:
+        G0, unseen = fill_unseen(G0, parents, data["seen"], fps, cfg)
+        if unseen:
+            L0 = X.to_local(G0, parents)
+            log(f"unseen: {unseen} joint poses the camera hardly saw now follow the movement around them")
     L = L0
 
     # A clean capture needs no repair, and every repair costs a little of the real motion: feet that
     # really slide get pinned, fast moves get rounded. So the corrections scale with the noise found.
     noise = capture_noise(X.world_points(G0, obj), fps)
+    try:
+        tremble = foot_tremble(X.world_points(G0, obj), fps, Ft.find_legs(names, parents, cfg["left_foot"], cfg["right_foot"]))
+    except ValueError:
+        tremble = None
     strength, full, clean = 1.0, dict(cfg), False
     if cfg["adapt"] and noise is not None:
         strength = float(np.clip((noise - NOISE_CLEAN) / (NOISE_ROUGH - NOISE_CLEAN), 0.0, 1.0))
+        if tremble is not None:
+            strength = max(strength, float(np.clip((tremble - TREMBLE_CLEAN) / (TREMBLE_ROUGH - TREMBLE_CLEAN), 0.0, 1.0)))
         mix = lambda clean, rough: clean + (rough - clean) * strength
         cfg["smooth_s"] = cfg["smooth_s"] * strength if strength >= 0.15 else 0.0
         cfg["despike"] = cfg["despike"] and strength >= 0.15
@@ -207,7 +371,8 @@ def run(data, cfg=None, analyze_only=False, log=print, stage=lambda name: None):
         # leg to gain that millimetre moves the knee by centimetres. Leave the capture as it is.
         clean = strength < 0.15
     if noise is not None:
-        log(f"quality: capture noise {noise * 1700:.2f} mm (for a 1.7 m body), correction strength {100 * strength:.0f}%"
+        sway = "" if tremble is None else f", feet at rest sway {tremble * 1700:.1f} mm"
+        log(f"quality: capture noise {noise * 1700:.2f} mm{sway} (for a 1.7 m body), correction strength {100 * strength:.0f}%"
             + ("" if cfg["adapt"] else " (not adapted)"))
 
     free = travelling(L0, names, parents, obj, cfg)
@@ -262,9 +427,7 @@ def run(data, cfg=None, analyze_only=False, log=print, stage=lambda name: None):
             t = S.savgol(t.reshape(F, -1), w).reshape(F, J, 3)
             log(f"smooth: window {w} frames at {fps:g} fps")
         Rg = X.quat_to_mat(q / np.maximum(np.linalg.norm(q, axis=-1, keepdims=True), 1e-12)) if Rs is None else Rs
-        Rl = np.empty_like(Rg)
-        for j, p in enumerate(parents):
-            Rl[:, j] = Rg[:, j] if p < 0 else np.swapaxes(Rg[:, p], -1, -2) @ Rg[:, j]
+        Rl = in_parent(Rg, G0, parents)
         # A joint that never turns relative to its parent (fingers the capture did not track)
         # must stay exactly still: later stages recognise such joints by that.
         _, R0l, _ = X.decompose(L0)
@@ -338,10 +501,13 @@ def run(data, cfg=None, analyze_only=False, log=print, stage=lambda name: None):
         L = keep_bones(L, L0, free)
 
     G = X.fk(L, parents)
-    P0, P1 = X.world_points(G0, obj), X.world_points(G, obj)
+    P0, P1 = X.world_points(captured, obj), X.world_points(G, obj)
     report = dict(frames=F, joints=J, fps=fps, smoother=cfg["smoother"], before=metrics(P0, fps, legs, info))
     report["noise_mm"] = None if noise is None else noise * 1700
     report["strength"] = strength
+    report["foot_sway_mm"] = None if tremble is None else tremble * 1700
+    report["pops_repaired"] = pops
+    report["unseen_filled"] = unseen
     if not analyze_only:
         H_ = max(float(np.median(np.ptp(P0[:, :, 2], axis=1))), 1e-9)
         rigid = [(j, p) for j, p in enumerate(parents) if p >= 0 and not free[j]]

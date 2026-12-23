@@ -15,6 +15,10 @@ It uses or builds on the following work.
 
 The weights of both networks are not included; see models/README.md.
 
+- **SMPL-X**: `body.py` shows the SMPL-X body when Vivo VideoMocap, with the model its user downloaded, is installed next
+  to this program. The model has its own licence (https://smpl-x.is.tue.mpg.de), which does not allow passing it on:
+  it is only read from there, never copied, packaged or exported.
+
 ## Software used at run time
 
 | Software | Use | Licence |

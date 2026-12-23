@@ -2,10 +2,12 @@
 
 Start it with the .bat launcher or: python gui.py [input.fbx]
 """
+import base64
 import hashlib
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,10 @@ from tkinter import filedialog, messagebox, ttk
 import numpy as np
 
 import refine
+import bar_icons
+import studio_link
 import theme
+from history import History
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
@@ -25,32 +30,44 @@ try:
 except OSError:
     VERSION = ""
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+CLICK = "Confirm" if studio_link.active() else "Export"  # what keeps a result: inside Actorsmith Studio, and alone
 CACHE = os.path.join(tempfile.gettempdir(), "mocap_refine_cache")
 
-BG, GRID, AXIS = "#26282c", "#3a3d43", "#555a63"
+BG, GRID, AXIS = "#292b30", "#404247", "#555a63"  # the same background and grid in every program
+GRID_MAJOR, GRID_X, GRID_Y = "#54575e", "#8c3833", "#3f6e35"
+AXES = (("X", (1.0, 0.0, 0.0), "#e0483c"), ("Y", (0.0, 1.0, 0.0), "#6cc24a"), ("Z", (0.0, 0.0, 1.0), "#3c8cf0"))
 BEFORE, AFTER, TEXT, DIM = "#f0885c", "#5aa9ff", "#dddddd", "#8a8a8a"
 EDGE_B, EDGE_A = "#7a3d22", "#1f4f85"
 LAYOUTS = (("1", "Single"), ("2h", "2 Side by Side"), ("2v", "2 Stacked"), ("3l", "3 (Large Left)"),
-           ("3t", "3 (Large Top)"), ("4", "4 Views"))
+           ("3t", "3 (Large Top)"), ("3c", "3 Columns"), ("4", "4 Views"))
+# the same names as in the other programs, for the lists and menus that have room for them
+LAYOUT_NAMES = {"1": "1 View", "2h": "2 Views: side by side", "2v": "2 Views: one above the other", "3l": "3 Views: big on the left",
+                "3t": "3 Views: big on top", "3c": "3 Views: three columns", "4": "4 Views: 2 x 2"}
 LAYOUT_RECTS = {"1": [(0, 0, 1, 1)], "2h": [(0, 0, .5, 1), (.5, 0, 1, 1)], "2v": [(0, 0, 1, .5), (0, .5, 1, 1)],
                 "3l": [(0, 0, .5, 1), (.5, 0, 1, .5), (.5, .5, 1, 1)], "3t": [(0, 0, 1, .5), (0, .5, .5, 1), (.5, .5, 1, 1)],
+                "3c": [(0, 0, 1 / 3, 1), (1 / 3, 0, 2 / 3, 1), (2 / 3, 0, 1, 1)],
                 "4": [(0, 0, .5, .5), (.5, 0, 1, .5), (0, .5, .5, 1), (.5, .5, 1, 1)]}
 VIEWS = (("persp", "Persp"), ("top", "Top"), ("bottom", "Bottom"), ("front", "Front"), ("back", "Back"), ("right", "Right"),
          ("left", "Left"))
-VIEW_NAMES = dict(VIEWS)
+VIEW_NAMES = dict(VIEWS, persp="Perspective", right="Side (Right)", left="Side (Left)")
 VIEW_ANGLE = dict(top=(0, 90), bottom=(0, -90), front=(0, 0), back=(180, 0), right=(90, 0), left=(-90, 0))  # yaw, pitch
 PANE_ACTIVE, PANE_EDGE = "#5b8fd6", "#141414"
 ALT = 0x20000  # Alt held, in a Windows mouse event
 MARKS = (("persp", "Persp", 0, -62), ("top", "Top", -96, 0), ("front", "Front", 0, 62), ("right", "Side", 96, 0))
 HOT_BG, HOT_BTN, HOT_ON, HOLD_MS = "#1c1d20", "#31343a", "#4b8bff", 350
-SKEL_COLOUR, SKEL_PLAIN = ("#ffd9c4", "#d6ecff"), "#ffe9a8"
-MESH_COLOUR, MESH_PLAIN = ((0.90, 0.58, 0.44), (0.45, 0.66, 0.93)), (0.78, 0.78, 0.80)
+# as Vivo VideoMocap draws a take: the body blue grey, its bones orange, the fingers yellow
+SKEL_BODY, SKEL_HAND = "#ff941f", "#ffd140"
+SKEL_COLOUR = ("#ffd9c4", "#d6ecff")  # original and refined on top of each other
+MESH_BODY, MESH_PLAIN = (0.62, 0.70, 0.80), (0.78, 0.78, 0.80)  # a stand-in; a character of the file
+MESH_COLOUR = ((0.90, 0.56, 0.32), MESH_BODY)  # original and refined on top of each other
+FINGER = ("index", "middle", "ring", "pinky", "thumb", "finger")
 TRAIL_COLOUR = ((0.94, 0.53, 0.36), (0.35, 0.66, 1.0))
 TL_BG, TL_KEY, TL_CONTACT, TL_HEAD = "#16171a", "#4d525b", "#4fb477", "#ff5c5c"
 IMPORT_TYPES = (".fbx", ".bvh", ".glb", ".gltf", ".dae", ".blend")
 EXPORT_TYPES = (".fbx", ".bvh", ".glb", ".gltf", ".dae")
 OPEN_FILTER = [("Motion files", " ".join("*" + e for e in IMPORT_TYPES)), ("All files", "*.*")]
 SAVE_FILTER = [("FBX", "*.fbx"), ("glTF binary", "*.glb"), ("glTF", "*.gltf"), ("BVH (bones only)", "*.bvh"), ("Collada", "*.dae")]
+NO_FRAMES = "0 / 0     0.00 s"
 SPEEDS = ("0.1x", "0.25x", "0.5x", "1x", "2x")
 MODES = (("before", "Original"), ("after", "Refined"), ("side", "Side by Side"), ("over", "Overlay"))
 FONT = "Segoe UI"
@@ -227,16 +244,22 @@ class Clip:
         self.width = np.array([0.15 if p in trunk and j in trunk else 0.10 if p in trunk
                                else float(np.clip(0.21 * L / self.unit, 0.014, 0.085))
                                for (p, j), L in zip(self.bones, length)]) * self.unit
-        self.joints = sorted({j for b in self.bones for j in b if bone_len[j] > 0.035 * self.height or j == hip})
+        self.hand = {j for j in used if any(t in self.names[j].lower() for t in FINGER)}
+        self.joints = sorted({j for j in used if bone_len[j] > 0.035 * self.height or j == hip or j in self.hand})
         if rig and self.mesh is None:
             # no mesh in the file: dress the skeleton in a stand-in body
             try:
+                import body
+                self.mesh = body.build(rig["rest"], self.parents, self.names)
+            except Exception:
+                self.mesh = None  # an unusual skeleton: the simpler figure below
+            try:
                 import mannequin
                 scale = float(abs(np.linalg.det(rig["obj"][0][:3, :3].astype(float))) ** (1 / 3)) or 1.0
-                self.mesh = mannequin.build(rig["rest"], self.parents, self.names, self.bones, trunk, self.height, scale)
-                self.stand_in = self.mesh is not None
+                self.mesh = self.mesh or mannequin.build(rig["rest"], self.parents, self.names, self.bones, trunk, self.height, scale)
             except Exception:
-                self.mesh = None
+                pass
+            self.stand_in = self.mesh is not None
         if self.mesh is not None:
             self.mesh.update(obj=rig["obj"], pose=rig["pose"], inv_rest=np.linalg.inv(rig["rest"]).astype(np.float32))
         self.head = next((j for j, n in enumerate(self.names) if n.split(":")[-1].lower() == "head"),
@@ -277,13 +300,16 @@ class App:
         k = self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)  # display scaling
         w, h = min(int(1500 * k), root.winfo_screenwidth() - 80), min(int(900 * k), root.winfo_screenheight() - 120)
         root.geometry(f"{w}x{h}")
-        root.minsize(int(1000 * k), int(640 * k))
+        root.minsize(int(1180 * k), int(640 * k))
         self.q = queue.Queue()
         self.proc, self.busy, self.cancelled = None, False, False
         self.clip, self.frame, self.playing = None, 0, False
         # four cameras; a layout shows the first one, two, three or four of them
         self.panes = [dict(kind=kind, yaw=np.radians(-35.0), pitch=np.radians(12.0), zoom=1.0)
                       for kind in ("persp", "top", "front", "right")]
+        self.direction = 1  # playing forward, or -1: backwards
+        self.big = False  # one pane was made big by a double click or a tap on space: the next one goes back
+        self.view_tags = []  # the view names in the corners of the panes
         self.active = 0  # the pane the mouse last worked in
         self.layout_now, self.multi, self.swap = "1", "4", 0  # split in use, split to go back to, pane lent to slot 0
         self.space_at = self.space_job = self.hot_job = self.hotbox = None
@@ -292,6 +318,7 @@ class App:
         self.has_mesh = False
         self.cam, self.cam_z = np.zeros(2), 0.0  # what the camera looks at, on the floor plane, and its height offset
         self.key, self.result, self.exported = None, None, None
+        self.kept = False  # the result on screen was confirmed: it is in Actorsmith Studio's library
 
         v = self.v = dict(
             input=tk.StringVar(), output=tk.StringVar(),
@@ -301,6 +328,7 @@ class App:
             physics=tk.BooleanVar(value=False), ai=tk.BooleanVar(value=False), prior=tk.BooleanVar(value=False),
             mode=tk.StringVar(value="before"), follow=tk.BooleanVar(value=False), trail=tk.BooleanVar(value=False),
             speed=tk.StringVar(value="1x"), mesh=tk.BooleanVar(value=True), joints=tk.BooleanVar(value=True),
+            grid=tk.BooleanVar(value=True), loop=tk.BooleanVar(value=True),
             layout=tk.StringVar(value="1"),
             # frame settings of the open file; "" means: as it is in the file
             fps_as=tk.StringVar(), fps_to=tk.StringVar(), start_at=tk.StringVar(),
@@ -311,6 +339,13 @@ class App:
         self.range, self.outer, self.refined_range = (0, 0), (0, 0), None
         self.slide = None  # the drag in progress on the range slider
         self.scale_updates = []
+        self.loading, self.wanted = None, None  # what the file is being read for; the ranges to set after reading (undo)
+        self.pressed = False  # the left mouse button, for undo: a whole drag is one step
+        self.history = History(self.settings_now, self.settings_back, lambda: self.pressed)
+        for key, name in self.OPTIONS.items():
+            v[key].trace_add("write", lambda *_, key=key, name=name: self.history.touch(name, number=key in ("smooth", "finger_motion")))
+        root.bind_all("<ButtonPress-1>", lambda e: setattr(self, "pressed", True), add="+")
+        root.bind_all("<ButtonRelease-1>", lambda e: setattr(self, "pressed", False), add="+")
         self.style()
         self.build_menu()
         self.build_panel()
@@ -326,11 +361,12 @@ class App:
         c.bind("<ButtonPress-1>", self.grab)
         c.bind("<B1-Motion>", self.drag)
         c.bind("<MouseWheel>", self.wheel)
+        c.bind("<Double-Button-1>", self.double)
         for b, move in ((2, self.pan), (3, self.dolly)):
             c.bind(f"<ButtonPress-{b}>", self.grab)
             c.bind(f"<B{b}-Motion>", move)
         for key in ("<Alt-v>", "<Alt-V>"):
-            root.bind(key, lambda e: (self.toggle(), "break")[1])
+            root.bind(key, lambda e: (self.toggle(self.direction), "break")[1])
         root.bind("<f>", lambda e: None if isinstance(e.widget, (ttk.Entry, tk.Text)) else self.frame_view())
         self.draw_slider()
         for key, fn in (("<KeyPress-space>", self.space_down), ("<KeyRelease-space>", self.space_up),
@@ -357,14 +393,57 @@ class App:
         self.status_colours = theme.apply(self.root, self.k, FONT)
 
     def build_menu(self):
-        """Menu bar: the same actions as the buttons, plus recent files and housekeeping."""
+        """The top bar: icon, name, tagline and the main actions, as in the other programs. On its right the menus:
+        the same actions, plus recent files and housekeeping."""
         root, v = self.root, self.v
-        head = self.header = ttk.Frame(root, padding=(int(6 * self.k), int(4 * self.k)))
-        head.pack(side="top", fill="x")
-        tk.Frame(root, bg=theme.C["line"], height=1).pack(side="top", fill="x")
+        k = self.k
+        bar = self.header = ttk.Frame(root, height=int(42 * k))
+        bar.pack(side="top", fill="x")
+        bar.pack_propagate(False)
+        menus = ttk.Frame(bar)
+        menus.pack(side="right", padx=int(6 * k))
+        head = ttk.Frame(bar, width=int(345 * k), height=int(42 * k))  # as wide in every program
+        head.pack(side="left")
+        head.pack_propagate(False)
+        tk.Frame(root, bg="#151515", height=int(43 * k + 0.5) - int(42 * k)).pack(side="top", fill="x")
+        try:  # icon, name and tagline in front of the menus
+            from PIL import Image, ImageTk
+            size = int(26 * self.k)
+            icon = Image.open(os.path.join(HERE, "icon.ico")).convert("RGBA").resize((size, size), Image.LANCZOS)
+            self.logo = ImageTk.PhotoImage(icon)
+            tk.Label(head, image=self.logo, bg=theme.C["bg"], bd=0, padx=0, pady=0).pack(side="left", padx=(int(10 * k), int(8 * k)))
+        except Exception:  # no Pillow: the name alone
+            pass
+        tk.Label(head, text="Lissom Motion Refine", font=("Segoe UI Semibold", 12), bg=theme.C["bg"], fg="#f0f0f0", bd=0, padx=0).pack(side="left")
+        tk.Label(head, text="Mocap cleanup · Feet · Jitter", font=(FONT, 7), bg=theme.C["bg"], fg=theme.C["muted"], bd=0, padx=0).pack(
+            side="left", padx=(int(8 * k), 0))
+
+        def command(text, hint, slot, style="Bar.TButton", **kw):
+            kind, _, text = text.partition("  ")
+            on, off = ("#ffffff", "#7c8794") if "Accent" in style else ("#d8d8d8", theme.C["faint"])
+            icons = [tk.PhotoImage(data=base64.b64encode(bar_icons.png(kind, int(round(18 * k)), colour))) for colour in (on, off)]
+            b = ttk.Button(bar, text=text, style=style, command=slot, takefocus=False, compound="left",
+                           image=(icons[0], "disabled", icons[1]), **kw)
+            b.icons = icons  # Tk forgets a picture nobody holds
+            b.pack(side="left", padx=(0, int(4 * k)))
+            tip(b, hint)
+            return b
+
+        command("open  Open File", "Open a motion file (Ctrl+O). You can also drop one on the window.", self.pick_input)
+        self.run_btn = command("play  Run Refine", "Clean up the motion with the options on the left (F5). It only changes the view.",
+                               self.start, "Bar.Accent.TButton")
+        command("compare  Compare in Blender", "Open the original and the exported result side by side in Blender.", self.open_blender)
+        self.stop_btn = command("stop  Stop", "Stop the running job (Esc).", self.stop, state="disabled")
+        self.keep_btn = command("confirm  Confirm", "Keep the refined motion in Actorsmith Studio: it shows under My Motions on the left, "
+                                "ready for the next steps. No file has to be exported.", self.confirm, state="disabled")
+        if not studio_link.active():
+            self.keep_btn.pack_forget()
+        self.export_btn = command("export  Export", "Save the refined motion (Ctrl+E).", self.export, state="disabled")
+        command("folder  Output Folder", "Open the folder the results are saved to.", self.open_folder)
+        self.reset_btn = command("reset  Reset…", "Start again: the options back to their defaults, the open motion closed, or everything. Nothing on disk is deleted.", self.show_reset_menu)
 
         def menu(label, **kw):
-            button = ttk.Menubutton(head, text=label, takefocus=False)
+            button = ttk.Menubutton(menus, text=label, takefocus=False, style="Bar.TMenubutton")
             button.pack(side="left")
             m = tk.Menu(button, tearoff=False, **kw)
             theme.style_menu(m)
@@ -394,6 +473,8 @@ class App:
         m.add_command(label="Run Refine", accelerator="F5", command=self.start)
         m.add_command(label="Stop", accelerator="Esc", command=self.stop)
         m.add_separator()
+        m.add_command(label="Undo Setting", accelerator="Ctrl+Z", command=self.step_history)
+        m.add_command(label="Redo Setting", accelerator="Ctrl+Shift+Z", command=lambda: self.step_history(redo=True))
         m.add_command(label="Reset Options", command=self.reset_options)
 
         m = self.view_menu = menu("View", postcommand=self.refresh_menus)
@@ -401,20 +482,22 @@ class App:
             m.add_radiobutton(label=text, variable=v["mode"], value=key, command=self.rebuild)
         m.add_separator()
         m.add_checkbutton(label="Mesh", variable=v["mesh"], command=self.rebuild)
-        m.add_checkbutton(label="Joints", variable=v["joints"], command=self.rebuild)
-        m.add_checkbutton(label="Foot Trails", variable=v["trail"], command=self.rebuild)
+        m.add_checkbutton(label="Bones", variable=v["joints"], command=self.rebuild)
+        m.add_checkbutton(label="Grid", variable=v["grid"], command=self.rebuild)
+        m.add_checkbutton(label="Trail", variable=v["trail"], command=self.rebuild)
         m.add_separator()
         split = sub(m)
         m.add_cascade(label="Layout", menu=split)
-        for key, text in LAYOUTS:
+        for key, text in LAYOUT_NAMES.items():
             split.add_radiobutton(label=text, variable=v["layout"], value=key, command=self.set_layout)
         look = sub(m)
         m.add_cascade(label="View of Selected Panel", menu=look)
-        for key, text in VIEWS:
+        for key, text in VIEW_NAMES.items():
             look.add_command(label=text, command=lambda key=key: self.set_view(key))
         m.add_separator()
-        m.add_checkbutton(label="Follow Camera", variable=v["follow"], command=self.draw)
+        m.add_checkbutton(label="Follow", variable=v["follow"], command=self.draw)
         m.add_command(label="Frame", accelerator="F", command=self.frame_view)
+        m.add_command(label="Reset View", command=self.reset_view)
         m.add_command(label="Show Whole Path", command=lambda: (self.clip and (self.fit_path(), self.draw())))
         m.add_separator()
         m.add_command(label="Compare in Blender", command=self.open_blender)
@@ -426,34 +509,111 @@ class App:
         for key, fn in (("<Control-n>", self.new_scene), ("<Control-o>", self.pick_input), ("<Control-e>", self.export), ("<Control-q>", self.close),
                         ("<F5>", self.start), ("<Escape>", self.stop)):
             root.bind(key, lambda e, fn=fn: None if typing(e) and key != "<Escape>" else fn())
+        root.bind("<Control-KeyPress>", self.history_key)
+
+    # ------------------------------------------------------------------ undo / redo of the settings
+    OPTIONS = dict(smooth="Jitter removal", finger_motion="Finger motion", despike="Remove pops", footlock="Lock feet",
+                   fingers="Loosen stiff fingers", adapt="Adapt strength to data quality", physics="Physics simulation", ai="AI filter", prior="Motion prior")
+    OF_FILE = ("fps_as", "fps_to", "start_at", "range", "outer")  # settings that belong to the open file
+
+    def settings_now(self):
+        now = {key: self.v[key].get() for key in (*self.OPTIONS, "fps_as", "fps_to", "start_at")}
+        now.update(range=self.range, outer=self.outer)
+        return now
+
+    def settings_back(self, state):
+        v = self.v
+        for key in self.OPTIONS:
+            v[key].set(state[key])
+        for update in self.scale_updates:
+            update()
+        if self.clip is None:
+            return
+        v["start_at"].set(state["start_at"])
+        if (state["fps_as"], state["fps_to"]) != (v["fps_as"].get(), v["fps_to"].get()):  # other frames: read the file again
+            v["fps_as"].set(state["fps_as"])
+            v["fps_to"].set(state["fps_to"])
+            self.result = self.exported = None  # confirmed in step_history
+            self.wanted = (state["outer"], state["range"])
+            self.open_input(v["input"].get(), keep=True)
+        else:
+            self.outer = state["outer"]
+            self.set_range(*state["range"])
+
+    def history_key(self, e):
+        # by the key, not the letter it types: with Caps Lock on, Ctrl+Z types a capital Z too
+        key = {90: "z", 89: "y"}.get(e.keycode) if os.name == "nt" else e.keysym.lower()
+        if key not in ("z", "y") or isinstance(e.widget, tk.Text):
+            return None
+        fields = ("range_a", "range_b", "outer_a", "outer_b")
+        if isinstance(e.widget, ttk.Entry) and self.clip is not None:
+            typed = [v.get() for v in (self.v[f] for f in fields)]
+            self.show_range()
+            if typed != [self.v[f].get() for f in fields]:  # a number that was not entered yet: only that goes
+                return "break"
+        self.step_history(redo=key == "y" or bool(e.state & 0x0001))
+        return "break"
+
+    def step_history(self, redo=False):
+        """Undo or redo a change of the options, the range or the frame settings. Never a result or a file."""
+        if self.busy:
+            return
+        word, steps = ("Redo", self.history.undone) if redo else ("Undo", self.history.done)
+        if not steps:
+            return self.say(f"Nothing to {word.lower()}.")
+        rates = lambda state: (state["fps_as"], state["fps_to"])
+        if rates(steps[-1][1]) != rates(self.history.now) and self.unsaved() and not messagebox.askyesno(
+                word, "Changing the frame rate reloads the file, and a refined result that was not exported is lost.\nContinue?"):
+            return
+        self.say(f"{word}: {self.history.redo() if redo else self.history.undo()}")
 
     def unsaved(self):
         """True if there is a refinement on screen that has not been exported."""
-        return bool(self.result) and not self.exported
+        return bool(self.result) and not self.exported and not self.kept
 
-    def new_scene(self):
-        """Back to the empty window. The option settings stay as they are."""
+    def show_reset_menu(self):
+        """What can be reset, under the Reset button. The same three choices in every program."""
+        if self.busy:
+            return messagebox.showinfo("Lissom Motion Refine", "Try again when the current job has finished.")
+        m = tk.Menu(self.root, tearoff=False)
+        theme.style_menu(m)
+        m.add_command(label="Options Only", command=self.reset_options)
+        m.add_command(label="Motion Only", command=self.new_scene)
+        m.add_separator()
+        m.add_command(label="Everything", command=lambda: self.new_scene(options=True))
+        b = self.reset_btn
+        m.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def new_scene(self, options=False):
+        """Back to the empty window. The option settings stay as they are, unless options is set."""
         if self.busy:
             return messagebox.showinfo("Lissom Motion Refine", "Try again when the current job has finished.")
         if self.clip is None:
-            return
+            return self.reset_options() if options else None
         ask = ("The refined result has not been exported yet.\nStart over without exporting?" if self.unsaved()
                else "Close the open motion and start over?")
+        if options:
+            ask += "\nThe options go back to their defaults too."
         if not messagebox.askyesno("New", ask, default="no", icon="warning" if self.unsaved() else "question"):
             return
         self.clip, self.key, self.result, self.exported = None, None, None, None
+        self.history.rebase(*self.OF_FILE)
         self.frame, self.playing, self.has_mesh, self.toast = 0, False, False, None
         self.v["input"].set("")
-        self.play_btn.configure(text="▶ Play")
+        self.show_play()
         self.set_modes(False)
         self.mesh_btn.configure(state="disabled")
         self.export_btn.configure(state="disabled")
+        self.keep_btn.configure(state="disabled")
         self.jump_btn.configure(state="disabled")
         self.file_label.configure(text="Open a motion file to refine.")
-        self.info.configure(text="")
-        self.set_status("Idle")
+        self.info.configure(text=NO_FRAMES)
+        self.seek_bar.show(0, 0, 0)
+        self.set_status("Ready")
         self.rebuild()
         self.draw_timeline()
+        if options:
+            self.reset_options()
 
     def refresh_menus(self):
         """Grey out what cannot be used right now and list the recent files."""
@@ -465,6 +625,8 @@ class App:
         self.run_menu.entryconfigure("Run Refine", state=on(loaded and not self.busy))
         self.run_menu.entryconfigure("Stop", state=on(self.busy))
         self.run_menu.entryconfigure("Reset Options", state=on(not self.busy))
+        self.run_menu.entryconfigure("Undo Setting", state=on(not self.busy and self.history.done))
+        self.run_menu.entryconfigure("Redo Setting", state=on(not self.busy and self.history.undone))
         for key, text in MODES:
             self.view_menu.entryconfigure(text, state=on(refined or (loaded and key == "before")))
         self.view_menu.entryconfigure("Mesh", state=on(self.has_mesh))
@@ -517,20 +679,24 @@ class App:
     def reset_options(self):
         if self.busy:
             return
-        for key, value in (("smooth", 0.25), ("finger_motion", 1.0), ("despike", True), ("footlock", True),
-                           ("fingers", True), ("adapt", True), ("physics", False), ("ai", False), ("prior", False)):
-            self.v[key].set(value)
+        with self.history.group("Reset Options"):
+            for key, value in (("smooth", 0.25), ("finger_motion", 1.0), ("despike", True), ("footlock", True),
+                               ("fingers", True), ("adapt", True), ("physics", False), ("ai", False), ("prior", False)):
+                self.v[key].set(value)
         for update in self.scale_updates:
             update()
+        self.say("The options are back to their defaults. Ctrl+Z brings yours back.")
 
     def show_help(self):
         messagebox.showinfo("Controls", "\n".join([
             "Open a file: File > Open, or drop it on the viewport",
             "",
-            "Viewport (as in Maya)",
-            "  Alt + left drag: tumble",
-            "  Alt + middle drag: pan",
-            "  Alt + right drag, wheel: zoom",
+            "Viewport",
+            "  Left drag: turn (a flat view: move)",
+            "  Right or middle drag: move",
+            "  Wheel: zoom",
+            "  Double click: that view big ↔ split layout (one view: reset it)",
+            "  Also as in Maya: Alt + left drag: tumble, Alt + middle drag: pan, Alt + right drag: zoom",
             "  F: frame the character where it is now",
             "  Space (tap): maximize the panel under the mouse ↔ split layout",
             "  Space (hold): hotbox (closes on release)",
@@ -545,32 +711,54 @@ class App:
             "",
             "Refine",
             "  F5: run refine (shown in the viewport only)",
+            "  Ctrl+Z / Ctrl+Shift+Z: undo / redo a change of the options, range or frame settings",
             "  Ctrl+E: export when you like the result",
             "  Esc: stop"]))
 
     def build_topbar(self, parent):
-        k = self.k
-        bar = ttk.Frame(parent, padding=(int(10 * k), int(7 * k)))
+        """The viewport header, in the same order as in the other programs: title, what to draw, the split; at the
+        right what only this program has (which motion to show) and Reset View."""
+        k, v = self.k, self.v
+        bar = ttk.Frame(parent, padding=(int(8 * k), 0), height=int(33 * k))  # with its line 34, as in every program
         bar.pack(side="top", fill="x")
-        ttk.Button(bar, text="Open File", command=self.pick_input).pack(side="left")
-        self.file_label = ttk.Label(bar, text="Open a motion file to refine.", style="File.TLabel")
-        # on the right: which motion to show, then what to draw, then the camera
-        chip = lambda text, var, cmd: ttk.Checkbutton(bar, text=text, variable=self.v[var], command=cmd,
-                                                      style="Toggle.TCheckbutton", takefocus=False)
-        ttk.Button(bar, text="Frame", command=self.frame_view).pack(side="right")
-        chip("Follow Camera", "follow", self.draw).pack(side="right", padx=(0, int(10 * k)))
-        chip("Foot Trails", "trail", self.rebuild).pack(side="right", padx=(0, int(3 * k)))
-        chip("Joints", "joints", self.rebuild).pack(side="right", padx=(0, int(3 * k)))
-        self.mesh_btn = chip("Mesh", "mesh", self.rebuild)
+        bar.pack_propagate(False)
+        tk.Frame(parent, bg="#151515", height=max(1, int(k))).pack(side="top", fill="x")
+        title = ttk.Frame(bar)
+        title.pack(side="left", padx=(0, int(12 * k)))
+        ttk.Label(title, text="3D Viewport", font=("Segoe UI Semibold", 9), foreground="#e6e6e6", padding=(int(7 * k), 0)).pack()
+        tk.Frame(title, bg=theme.C["accent"], height=max(1, int(2 * k))).pack(fill="x")
+
+        def chip(text, var, cmd, hint):
+            b = ttk.Checkbutton(bar, text=text, variable=v[var], command=cmd, style="Toggle.TCheckbutton", takefocus=False)
+            b.pack(side="left", padx=(0, int(4 * k)))
+            tip(b, hint)
+            return b
+        self.mesh_btn = chip("Mesh", "mesh", self.rebuild, "Draw the character's mesh, or a stand-in when the file has none.")
         self.mesh_btn.configure(state="disabled")
-        self.mesh_btn.pack(side="right", padx=(0, int(3 * k)))
-        tk.Frame(bar, bg=theme.C["line"], width=1).pack(side="right", fill="y", padx=int(10 * k), pady=int(3 * k))
+        chip("Bones", "joints", self.rebuild, "Draw the skeleton: joints and the bones between them.")
+        chip("Grid", "grid", self.rebuild, "Ground grid.")
+        chip("Trail", "trail", self.rebuild, "Path of the feet over the last two seconds.")
+        chip("Follow", "follow", self.draw, "Camera moves with the character. Off: the camera stays where you put it.")
+        reset = ttk.Button(bar, text="Reset View", style="Tool.TButton", command=self.reset_view, takefocus=False)
+        reset.pack(side="right")
+        tip(reset, "Camera back to the start, on the character. F: the same without turning the camera.")
+        modes = ttk.Frame(bar)
+        modes.pack(side="right", padx=(int(8 * k), int(12 * k)))
         self.mode_btns = {}
-        for key, text in reversed(MODES):
-            b = ttk.Radiobutton(bar, text=text, variable=self.v["mode"], value=key, command=self.rebuild,
+        for key, text in MODES:
+            b = ttk.Radiobutton(modes, text=text, variable=v["mode"], value=key, command=self.rebuild,
                                 style="Toggle.TRadiobutton", takefocus=False)
-            b.pack(side="right", padx=int(2 * k))
+            b.pack(side="left", padx=(0, int(2 * k)))
             self.mode_btns[key] = b
+        self.layout_box = ttk.Combobox(bar, values=list(LAYOUT_NAMES.values()), width=25, state="readonly", takefocus=False,
+                                       font=(FONT, 9))
+        self.layout_box.current(0)
+        self.layout_box.pack(side="left")
+        self.layout_box.bind("<<ComboboxSelected>>", lambda e: (self.set_layout(list(LAYOUT_NAMES)[self.layout_box.current()]),
+                                                                self.canvas.focus_set()))
+        tip(self.layout_box, "Several views at once. Click a view's name (bottom left) to change it; double click a view "
+                             "(or tap Space) to show it big, and again to go back.")
+        self.file_label = ttk.Label(bar, text="Open a motion file to refine.", style="File.TLabel", font=(FONT, 9))
         self.file_label.pack(side="left", padx=int(12 * k))  # last: it is the one that gives way when space is short
         self.set_modes(False)
 
@@ -578,11 +766,46 @@ class App:
         box = ttk.Frame(parent)
         box.pack(side="bottom", fill="x")
         k = self.k
+        bar = tk.Frame(box, bg=theme.C["play"], padx=int(8 * k), height=int(36 * k))  # the playback bar, as in the other programs
+        bar.pack(side="bottom", fill="x")
+        bar.pack_propagate(False)
+        self.icons = {kind: tk.PhotoImage(data=theme.transport_icon(kind, int(20 * k)))
+                      for kind in ("first", "back", "reverse", "play", "pause", "next", "last")}
+        gap = int(8 * k)
+
+        def small(kind, cmd, hint):
+            b = ttk.Button(bar, image=self.icons[kind], command=cmd, style="Play.TButton", takefocus=False)
+            b.pack(side="left", padx=(0, gap))
+            tip(b, hint)
+            return b
+        small("first", lambda: self.set_frame(0), "First frame (Home)")
+        small("back", lambda: self.step(-1), "One frame back (Left)")
+        self.reverse_btn = small("reverse", lambda: self.toggle(-1), "Play backwards / pause")
+        self.play_btn = small("play", lambda: self.toggle(1), "Play / pause (Alt+V)")
+        small("next", lambda: self.step(1), "One frame on (Right)")
+        small("last", lambda: self.set_frame(10 ** 9), "Last frame (End)")
+        b = ttk.Button(bar, text="Frame Settings", command=self.frame_settings, style="Tool.TButton", takefocus=False)
+        b.pack(side="left", padx=(0, gap))
+        tip(b, "Frame rate (interpret / convert), range, start number on export")
+        self.jump_btn = ttk.Button(bar, text="Go to Largest Change", command=self.jump, style="Tool.TButton", state="disabled", takefocus=False)
+        self.jump_btn.pack(side="left", padx=(0, gap))
+        loop = ttk.Checkbutton(bar, text="Loop", variable=self.v["loop"], style="Play.TCheckbutton", takefocus=False)
+        loop.pack(side="right", padx=(0, int(2 * k)))
+        tip(loop, "Start again at the end of the range. Off: stop there.")
+        speed = ttk.Combobox(bar, font=(FONT, 9), values=SPEEDS, textvariable=self.v["speed"], width=6, state="readonly", takefocus=False)
+        speed.pack(side="right", padx=(0, gap))
+        speed.bind("<<ComboboxSelected>>", lambda e: self.canvas.focus_set())
+        tip(speed, "Playback speed")
+        self.info = tk.Label(bar, text=NO_FRAMES, bg=theme.C["play"], fg=theme.C["text"], font=(FONT, 9), anchor="e", width=22, bd=0, padx=0)
+        self.info.pack(side="right", padx=(0, gap))
+        self.seek_bar = theme.SeekBar(bar, k, theme.C["play"], lambda f: (self.pause(), self.set_frame(f)))
+        self.seek_bar.pack(side="left", fill="x", expand=True, padx=(0, gap))
+        tk.Frame(box, bg="#151515", height=max(1, int(k))).pack(side="bottom", fill="x")
         row = tk.Frame(box, bg=TL_BG, padx=int(8 * k), pady=int(5 * k))
         row.pack(side="bottom", fill="x")
 
         def field(key, side, hint):
-            e = ttk.Entry(row, textvariable=self.v[key], width=7, justify="center")
+            e = ttk.Entry(row, font=(FONT, 9), textvariable=self.v[key], width=7, justify="center")
             e.pack(side=side, padx=int(2 * k))
             e.bind("<Return>", lambda ev: (self.entered_range(), self.canvas.focus_set(), "break")[2])
             e.bind("<FocusOut>", lambda ev: self.entered_range())
@@ -606,84 +829,68 @@ class App:
         self.timeline.bind("<Configure>", lambda e: self.draw_timeline())
         self.timeline.bind("<ButtonPress-1>", self.scrub)
         self.timeline.bind("<B1-Motion>", self.scrub)
-        k = self.k
-        bar = ttk.Frame(box, padding=(int(10 * k), int(6 * k)))
-        bar.pack(side="bottom", fill="x")
-        tk.Frame(box, bg=theme.C["line"], height=1).pack(side="bottom", fill="x")
-        small = lambda text, cmd, hint: (lambda b: (tip(b, hint), b)[1])(
-            ttk.Button(bar, text=text, width=3, command=cmd, style="Flat.TButton", takefocus=False))
-        small("⏮", lambda: self.set_frame(0), "Go to start (Home)").pack(side="left")
-        small("◀", lambda: self.step(-1), "Step back one frame (←)").pack(side="left")
-        self.play_btn = ttk.Button(bar, text="▶ Play", width=8, command=self.toggle, takefocus=False)
-        tip(self.play_btn, "Play / pause (Alt+V)")
-        self.play_btn.pack(side="left", padx=int(6 * k))
-        small("▶", lambda: self.step(1), "Step forward one frame (→)").pack(side="left")
-        small("⏭", lambda: self.set_frame(10 ** 9), "Go to end (End)").pack(side="left")
-        ttk.Combobox(bar, values=SPEEDS, textvariable=self.v["speed"], width=6, state="readonly",
-                     takefocus=False).pack(side="left", padx=int(14 * k))
-        self.info = ttk.Label(bar, text="", style="File.TLabel")
-        self.info.pack(side="left", padx=6)
-        self.info.pack_forget()
-        self.jump_btn = ttk.Button(bar, text="Go to Largest Change", command=self.jump, state="disabled", takefocus=False)
-        self.jump_btn.pack(side="right")
-        b = ttk.Button(bar, text="Frame Settings", command=self.frame_settings, takefocus=False)
-        b.pack(side="right", padx=int(6 * k))
-        tip(b, "Frame rate (interpret / convert), range, start number on export")
-        self.info.pack(side="left", padx=6)  # last: it gives way when the bar is narrow
+
+    NAME_WIDTH = 170  # the name column of the options panel
 
     def build_panel(self):
+        """The options, as categories with rows of 'name | value'. They scroll when the window is low; the
+        buttons and the log below them always show."""
         v = self.v
         k = self.k
-        panel = ttk.Frame(self.root, padding=(int(16 * k), int(10 * k)), width=int(360 * k))
-        panel.pack(side="right", fill="y")
+        C = theme.C
+        panel = tk.Frame(self.root, bg=C["row"], width=int(500 * k))  # as wide in every program
+        panel.pack(side="left", fill="y")
         panel.pack_propagate(False)
-        tk.Frame(self.root, bg=theme.C["line"], width=1).pack(side="right", fill="y")
-        wrap = int(296 * k)
-        indent = (int(26 * k), 0)  # under the text of a check box
+        edge = tk.Frame(self.root, bg="#151515", width=int(4 * k), cursor="sb_h_double_arrow")
+        edge.pack(side="left", fill="y")
+        edge.bind("<B1-Motion>", lambda e: panel.configure(
+            width=int(min(max(e.x_root - panel.winfo_rootx(), 400 * k), self.root.winfo_width() * 0.6))))
 
-        def section(text):
-            ttk.Separator(panel).pack(fill="x", pady=(int(9 * k), int(6 * k)))
-            ttk.Label(panel, text=text, style="Head.TLabel").pack(anchor="w", pady=(0, int(2 * k)))
+        log = self.category(panel, "Log", side="bottom", button=("Clear", self.clear_log))
+        log.configure(height=int(200 * k) - int(28 * k))  # with its header 200, as in every program
+        log.pack_propagate(False)
+        self.log = tk.Text(log, height=1, wrap="word", state="disabled", font=(FONT, 9), relief="flat",
+                           bg="#1a1a1a", fg=C["text"], padx=int(10 * k), pady=int(7.4 * k), highlightthickness=0, bd=0,
+                           selectbackground=C["accent"], selectforeground="#ffffff")
+        sb = ttk.Scrollbar(log, command=self.log.yview)
+        sb.pack(side="right", fill="y")
+        self.log.pack(side="left", fill="both", expand=True)
+        self.log.configure(yscrollcommand=theme.hide_when_full(sb, self.log))
+        for tag, colour in (("time", "#5a5a5a"), ("warn", "#f0a030"), ("error", "#ff6b6b")):
+            self.log.tag_configure(tag, foreground=colour)
 
-        ttk.Label(panel, text="Refine Options", style="Title.TLabel").pack(anchor="w")
-        section("Basic")
-        ttk.Checkbutton(panel, text="Remove pops", variable=v["despike"]).pack(anchor="w", pady=1)
-        ttk.Checkbutton(panel, text="Lock feet (remove sliding)", variable=v["footlock"]).pack(anchor="w", pady=1)
-        ttk.Checkbutton(panel, text="Loosen stiff fingers", variable=v["fingers"]).pack(anchor="w", pady=1)
-        ttk.Checkbutton(panel, text="Adapt strength to data quality", variable=v["adapt"]).pack(anchor="w", pady=1)
-        ttk.Label(panel, text="Clean mocap is left almost untouched; only rough motion (e.g. from video) is refined strongly.",
-                  style="Hint.TLabel", wraplength=wrap, justify="left").pack(anchor="w", padx=indent)
-        self.scale(panel, "Jitter removal", v["smooth"], 0.0, 0.6, "{:.2f} s")
-        self.scale(panel, "Finger motion", v["finger_motion"], 0.0, 2.0, "x{:.1f}")
+        tk.Frame(panel, bg="#151515", height=int(4 * k)).pack(side="bottom", fill="x")
+        run = tk.Frame(panel, bg=C["row"], height=int(90 * k))  # what the program is doing: the same in every program
+        run.pack(side="bottom", fill="x")
+        run.pack_propagate(False)
+        tk.Frame(panel, bg="#151515", height=int(4 * k)).pack(side="bottom", fill="x")
+        head = tk.Frame(run, bg=C["header"], height=int(28 * k) - 2)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        tk.Frame(run, bg="#151515", height=1).pack(fill="x")
+        tk.Label(head, text="Progress", bg=C["header"], fg="#e6e6e6", font=("Segoe UI Semibold", 9), padx=0, bd=0).pack(side="left", padx=int(12 * k), pady=(2, 0))
+        self.percent = tk.Label(head, text="", bg=C["header"], fg=C["muted"], font=(FONT, 9), padx=0)
+        self.percent.pack(side="right", padx=int(12 * k))
+        self.progress = tk.Canvas(run, height=int(8 * k), bg=C["field"], highlightthickness=0)
+        self.progress.bind("<Configure>", lambda e: self.set_progress(self.part))
+        self.part = 0
+        self.progress.pack(side="bottom", fill="x", padx=int(12 * k), pady=(0, int(10 * k)))
+        self.status = tk.Label(run, text="Ready", anchor="w", padx=0, pady=0, bd=0, font=(FONT, 9), bg=C["row"], fg=self.status_colours["ready"], justify="left")
+        self.status.pack(fill="both", expand=True, padx=int(12 * k))
+        self.status.bind("<Configure>", lambda e: self.status.configure(wraplength=e.width))
 
-        section("Extra Steps")
+        area = self.scroll_area(panel)
+        basic = self.category(area, "Refine Options")
+        self.check(basic, "Remove pops", v["despike"])
+        self.check(basic, "Lock feet (remove sliding)", v["footlock"])
+        self.check(basic, "Loosen stiff fingers", v["fingers"])
+        self.check(basic, "Adapt strength to data quality", v["adapt"],
+                   "Clean mocap is left almost untouched; only rough motion (e.g. from video) is refined strongly.")
+        self.scale(basic, "Jitter removal", v["smooth"], 0.0, 0.6, "{:.2f} s")
+        self.scale(basic, "Finger motion", v["finger_motion"], 0.0, 2.0, "x{:.1f}")
+        extra = self.category(area, "Extra Steps")
         for key, text in (("physics", "Physics simulation"), ("ai", "AI filter"), ("prior", "Motion prior")):
-            ttk.Checkbutton(panel, text=text, variable=v[key]).pack(anchor="w", pady=(4, 0))
-            ttk.Label(panel, text=HELP[key], style="Hint.TLabel", wraplength=wrap, justify="left").pack(anchor="w", padx=indent)
-
-        ttk.Separator(panel).pack(fill="x", pady=(int(9 * k), 0))
-        self.run_btn = ttk.Button(panel, text="Run Refine", style="Accent.TButton", command=self.start, takefocus=False)
-        self.run_btn.pack(fill="x", pady=(int(10 * k), int(6 * k)))
-        bg, fg = self.status_colours["idle"]
-        self.status = tk.Label(panel, text="Idle", anchor="w", padx=int(12 * k), pady=int(8 * k), font=(FONT, 10, "bold"),
-                               bg=bg, fg=fg, wraplength=wrap, justify="left")
-        self.status.pack(fill="x", pady=(0, int(6 * k)))
-        row = ttk.Frame(panel)
-        row.pack(fill="x")
-        self.stop_btn = ttk.Button(row, text="Stop", command=self.stop, state="disabled", takefocus=False)
-        self.stop_btn.pack(side="left")
-        self.progress = ttk.Progressbar(row, mode="determinate", maximum=1000)
-        self.progress.pack(side="left", fill="x", expand=True, padx=(int(10 * k), 0))
-        self.export_btn = ttk.Button(panel, text="Export…", style="Big.TButton", command=self.export, state="disabled",
-                                     takefocus=False)
-        self.export_btn.pack(fill="x", pady=(int(8 * k), int(3 * k)))
-        ttk.Label(panel, text="Refining only changes the view. Export when you like it.",
-                  style="Hint.TLabel", wraplength=wrap + int(26 * k), justify="left").pack(anchor="w")
-        row = ttk.Frame(panel)
-        row.pack(fill="x", pady=(int(8 * k), 0))
-        ttk.Button(row, text="Compare in Blender", command=self.open_blender, takefocus=False).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="Output Folder", command=self.open_folder, takefocus=False).pack(
-            side="left", fill="x", expand=True, padx=(int(6 * k), 0))
+            self.check(extra, text, v[key], HELP[key])
 
         # Everything that sets how the refinement runs. It is locked while one is running: what the
         # panel shows must be what the result on screen was made with.
@@ -693,30 +900,113 @@ class App:
                 yield from walk(c)
         self.option_widgets = [w for w in walk(panel) if isinstance(w, (ttk.Checkbutton, ttk.Scale))]
 
-        section("Log")
-        box = ttk.Frame(panel)
-        box.pack(fill="both", expand=True)
-        self.log = tk.Text(box, height=6, wrap="word", state="disabled", font=("Consolas", 8), relief="flat",
-                           bg=theme.C["field"], fg="#a9afba", padx=int(8 * k), pady=int(6 * k), highlightthickness=0,
-                           selectbackground=theme.C["accent"], selectforeground="#ffffff")
-        sb = ttk.Scrollbar(box, command=self.log.yview)
-        sb.pack(side="right", fill="y")
-        self.log.pack(side="left", fill="both", expand=True)
-        self.log.configure(yscrollcommand=sb.set)
+    def under_mouse(self, e, parent):
+        """Whether the mouse is over parent or something in it."""
+        try:
+            w = self.root.winfo_containing(e.x_root, e.y_root)
+        except (KeyError, tk.TclError):  # over the list of a combo box or a menu
+            return False
+        return w is not None and (str(w) + ".").startswith(str(parent) + ".")
+
+    def scroll_area(self, parent):
+        box = tk.Frame(parent, bg=theme.C["row"])
+        box.pack(side="top", fill="both", expand=True)
+        view = tk.Canvas(box, bg=theme.C["row"], highlightthickness=0, bd=0, height=1, yscrollincrement=int(20 * self.k))
+        bar = ttk.Scrollbar(box, orient="vertical", command=view.yview)
+        bar.pack(side="right", fill="y")
+        view.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(view, bg=theme.C["row"])
+        item = view.create_window(0, 0, window=inner, anchor="nw")
+        view.configure(yscrollcommand=theme.hide_when_full(bar, view))
+        inner.bind("<Configure>", lambda e: view.configure(scrollregion=(0, 0, e.width, e.height)))
+        view.bind("<Configure>", lambda e: view.itemconfigure(item, width=e.width))
+
+        def wheel(e):
+            if view.yview() != (0.0, 1.0) and self.under_mouse(e, box):
+                view.yview_scroll(-3 if e.delta > 0 else 3, "units")
+        self.root.bind_all("<MouseWheel>", wheel, add="+")
+        return inner
+
+    def category(self, parent, title, side="top", button=None):
+        """A header bar that folds what is under it, with an optional button. Returns the frame for the rows."""
+        k, C = self.k, theme.C
+        outer = tk.Frame(parent, bg=C["row"])
+        outer.pack(side=side, fill="x")
+        head = tk.Frame(outer, bg=C["header"], height=int(28 * k) - 2, cursor="hand2")
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        tk.Frame(outer, bg="#151515", height=1).pack(fill="x", pady=(0, 1))
+        arrow = tk.Label(head, text="▼", bg=C["header"], fg=C["text"], font=(FONT, 6), width=2)
+        arrow.pack(side="left", padx=(int(6 * k) + 1, int(2.6 * k)), pady=(0, 1))
+        name = tk.Label(head, text=title, bg=C["header"], fg="#e6e6e6", font=("Segoe UI Semibold", 9), bd=0, padx=0)
+        name.pack(side="left")
+        if button:
+            ttk.Button(head, text=button[0], command=button[1], style="Header.TButton", takefocus=False).pack(
+                side="right", fill="y", padx=int(8 * k), pady=(int(4 * k), int(3.5 * k)))
+        body = tk.Frame(outer, bg=C["row_line"])
+        body.pack(fill="x")
+
+        def fold(e):
+            shown = bool(body.winfo_manager())
+            body.pack_forget() if shown else body.pack(fill="x")
+            arrow.configure(text="▶" if shown else "▼")
+
+        def hover(e):
+            for w in (head, arrow, name):
+                w.configure(bg=C["header_hover" if self.under_mouse(e, head) else "header"])
+        for w in (head, arrow, name):
+            w.bind("<Button-1>", fold)
+        head.bind("<Enter>", hover)
+        head.bind("<Leave>", hover)
+        return body
+
+    def option_row(self, body, text, note=None):
+        """One 'name | value' row, with an optional note under the value. Returns its name and value parts."""
+        k, C = self.k, theme.C
+        row = tk.Frame(body, bg=C["row"])
+        row.pack(fill="x", pady=(0, 1))
+        row.columnconfigure(0, minsize=int((28 + self.NAME_WIDTH) * k))
+        row.columnconfigure(1, weight=1)
+        row.rowconfigure(0, minsize=int(28 * k))
+        name = tk.Label(row, text=text, bg=C["row"], fg=C["text"], font=(FONT, 9), anchor="w", bd=0, padx=0)
+        name.grid(row=0, column=0, sticky="w", padx=(int(22 * k), 0))
+        value = tk.Frame(row, bg=C["row"])
+        value.grid(row=0, column=1, sticky="ew", padx=(0, int(10 * k)))
+        if note:
+            text = tk.Label(row, text=note, bg=C["row"], fg=C["muted"], font=(FONT, 8), justify="left", anchor="w", padx=0)
+            text.grid(row=1, column=1, sticky="w", pady=(0, int(6 * k)))
+            row.bind("<Configure>", lambda e: text.configure(wraplength=max(e.width - int((38 + self.NAME_WIDTH) * k), int(120 * k))))
+
+        def hover(e):
+            on = self.under_mouse(e, row)
+            colour, prefix = (C["row_hover"], "RowHover.") if on else (C["row"], "Row.")
+            for w in (row, value, *row.winfo_children(), *value.winfo_children()):
+                if isinstance(w, ttk.Widget):
+                    w.configure(style=prefix + w.cget("style").split(".", 1)[1])
+                else:
+                    w.configure(bg=colour)
+        row.bind("<Enter>", hover)
+        row.bind("<Leave>", hover)
+        return name, value
+
+    def check(self, body, text, var, note=None):
+        name, value = self.option_row(body, text, note)
+        box = ttk.Checkbutton(value, variable=var, style="Row.TCheckbutton")
+        box.pack(side="left")
+        name.bind("<Button-1>", lambda e: box.invoke())  # the name works too; nothing happens while it is locked
 
     def lock_options(self, locked):
         for w in self.option_widgets:
             w.state(["disabled" if locked else "!disabled"])
 
-    def scale(self, parent, text, var, lo, hi, fmt):
-        row = ttk.Frame(parent)
-        row.pack(fill="x", pady=(int(5 * self.k), 0))
-        ttk.Label(row, text=text, width=13).pack(side="left")
-        shown = ttk.Label(row, width=6, style="Value.TLabel", anchor="e")
+    def scale(self, body, text, var, lo, hi, fmt):
+        _, value = self.option_row(body, text)
+        shown = tk.Label(value, width=6, bg=theme.C["row"], fg=theme.C["text"], font=(FONT, 9), anchor="e")
         shown.pack(side="right")
         update = lambda *_: shown.configure(text=fmt.format(var.get()))
         self.scale_updates.append(update)
-        ttk.Scale(row, from_=lo, to=hi, variable=var, command=update).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Scale(value, from_=lo, to=hi, variable=var, command=update, style="Row.Horizontal.TScale").pack(
+            side="left", fill="x", expand=True)
         update()
 
     def set_modes(self, refined):
@@ -803,8 +1093,8 @@ class App:
         for x in (x0 + 3, x1 - 3 - g):
             s.create_rectangle(x, (h - g) / 2, x + g, (h + g) / 2, fill="#8f96a3", outline="")
         if x1 - x0 > 110 * k:
-            s.create_text(x0 + g + 9, h / 2, anchor="w", text=str(self.range[0] + fs), fill=TEXT, font=("Consolas", 9))
-            s.create_text(x1 - g - 9, h / 2, anchor="e", text=str(self.range[1] + fs), fill=TEXT, font=("Consolas", 9))
+            s.create_text(x0 + g + 9, h / 2, anchor="w", text=str(self.range[0] + fs), fill=TEXT, font=(FONT, 9))
+            s.create_text(x1 - g - 9, h / 2, anchor="e", text=str(self.range[1] + fs), fill=TEXT, font=(FONT, 9))
         self.slider_bar = (x0, x1)
 
     def slider_press(self, e):
@@ -864,6 +1154,7 @@ class App:
         self.range = (a, b)
         self.show_range()
         self.frame = int(np.clip(self.frame, a, b))
+        self.history.touch("Range", number=True)
         if changed:
             self.draw_timeline()
             self.draw()
@@ -919,10 +1210,12 @@ class App:
         if not keep:
             for key in ("fps_as", "fps_to", "start_at"):
                 self.v[key].set("")
+        self.loading = "undo" if self.wanted else "frames" if keep else "file"
         self.v["input"].set(path)
         self.recent(add=path)
         self.result = self.exported = self.refined_range = None
         self.export_btn.configure(state="disabled")
+        self.keep_btn.configure(state="disabled")
         self.file_label.configure(text=os.path.basename(path) + "  loading…")
         st = os.stat(path)
         key = hashlib.sha1(f"v4|{path}|{st.st_size}|{st.st_mtime_ns}|{' '.join(self.frame_args())}".encode()).hexdigest()[:16]
@@ -944,7 +1237,7 @@ class App:
         same = self.clip is not None and self.clip.F == clip.F and clip.refined
         self.clip = clip
         self.playing = False
-        self.play_btn.configure(text="▶ Play")
+        self.show_play()
         self.set_modes(clip.refined)
         if clip.refined:
             self.v["mode"].set("side")
@@ -953,13 +1246,27 @@ class App:
         if not same:
             self.frame = 0
             self.range = self.outer = (0, clip.F - 1)
+            if self.wanted and self.wanted[0][1] < clip.F:
+                self.outer, self.range = self.wanted
+                self.frame = self.range[0]
             self.fit_path()
         self.show_range()
+        self.loaded()
         self.setup_mesh(fresh=not same)
         self.file_label.configure(text=f"{os.path.basename(self.v['input'].get())}   "
                                        f"{clip.F} frames · {clip.fps:g} fps · {clip.F / clip.fps:.1f} s · {len(clip.names)} bones")
         self.rebuild()
         self.draw_timeline()
+
+    def loaded(self):
+        """After reading a file, also when that failed: tell the undo history what the new settings mean."""
+        why, self.loading, self.wanted = self.loading, None, None
+        if why == "file":
+            self.history.rebase(*self.OF_FILE)
+        elif why == "frames":
+            self.history.touch("Frame Settings")
+        elif why == "undo":
+            self.history.sync()
 
     def setup_mesh(self, fresh=True):
         """Hand the clip's mesh to the OpenGL renderer; without one the viewport shows bones."""
@@ -1012,6 +1319,56 @@ class App:
         if redraw:
             self.draw()
 
+    def reset_view(self):
+        """The camera as it was at the start, looking at the character."""
+        if self.clip is None:
+            return
+        for pane in self.panes:
+            pane["yaw"], pane["pitch"] = np.radians(-35.0), np.radians(12.0)
+        self.frame_view()
+
+    def double(self, e):
+        """Double click: that view big, or back to the split. With one view: reset it."""
+        if self.clip is None:
+            return
+        if self.layout_now == "1":
+            return self.set_layout(self.multi) if self.big else self.reset_view()
+        self.active = self.pane_at(e.x, e.y)
+        self.set_layout("1")
+        self.big = True
+
+    def choose_view(self, i):
+        """The list of views, under the name in the corner of pane i."""
+        menu, now = tk.Menu(self.root, tearoff=False), tk.StringVar(value=self.panes[i]["kind"])
+        theme.style_menu(menu)
+
+        def pick(kind):
+            self.active = i
+            self.set_view(kind)
+        for key, text in VIEW_NAMES.items():
+            menu.add_radiobutton(label=text, variable=now, value=key, command=lambda key=key: pick(key))
+        menu.now = now
+        tag = self.view_tags[i]
+        menu.tk_popup(tag.winfo_rootx(), tag.winfo_rooty() + tag.winfo_height())
+
+    def place_tags(self):
+        """The name of each view at the bottom left of its pane; a click changes the view."""
+        rects = self.pane_rects() if self.clip is not None else []
+        while len(self.view_tags) < len(rects):
+            i = len(self.view_tags)
+            tag = tk.Label(self.canvas, bg="#1e2024", fg="#c8ccd4", font=("Segoe UI Semibold", 9), padx=int(10 * self.k),
+                           pady=int(3 * self.k), cursor="hand2")
+            tag.bind("<Button-1>", lambda e, i=i: self.choose_view(i))
+            tag.bind("<Enter>", lambda e, tag=tag: tag.configure(bg="#282c34", fg="#ffffff"))
+            tag.bind("<Leave>", lambda e, tag=tag: tag.configure(bg="#1e2024", fg="#c8ccd4"))
+            self.view_tags.append(tag)
+        for i, tag in enumerate(self.view_tags):
+            if i < len(rects):
+                tag.configure(text=VIEW_NAMES[self.panes[i]["kind"]] + "  ▾")
+                tag.place(x=rects[i][0] + int(8 * self.k), y=rects[i][3] - int(6 * self.k), anchor="sw")
+            else:
+                tag.place_forget()
+
     # ------------------------------------------------------------------ viewport
     def pane_rects(self):
         """Pixel rectangles (x0, y0, x1, y1) of the panes of the current layout."""
@@ -1050,7 +1407,8 @@ class App:
         else:
             self.multi = key
             self.active = min(self.active, len(LAYOUT_RECTS[key]) - 1)
-        self.layout_now = key
+        self.layout_now, self.big = key, False
+        self.layout_box.current(list(LAYOUT_NAMES).index(key))
         self.rebuild()
         self.refresh_hotbox()
 
@@ -1062,6 +1420,7 @@ class App:
             return self.set_layout(self.multi)
         self.pick_pane_at_pointer()
         self.set_layout("1")
+        self.big = True
 
     def pick_pane_at_pointer(self):
         c = self.canvas
@@ -1081,12 +1440,13 @@ class App:
         c = self.canvas
         c.delete("all")
         self.items = {}
+        self.place_tags()
         w, h = max(c.winfo_width(), 10), max(c.winfo_height(), 10)
         if self.clip is None:
-            c.create_text(w / 2, h / 2 - 14, fill=DIM, font=(FONT, 16),
+            c.create_text(w / 2, h / 2 - 14, fill=DIM, font=(FONT, 11),
                           text="Drop a motion file here, or click Open File")
-            c.create_text(w / 2, h / 2 + 18, fill="#666666", font=(FONT, 10),
-                          text="Alt+drag: tumble / pan (middle) / zoom (right)   F: frame   "
+            c.create_text(w / 2, h / 2 + 18, fill="#666666", font=(FONT, 9),
+                          text="Drag: turn   Right drag: move   Wheel: zoom   F: frame   "
                                "Space: maximize ↔ split   Hold Space: hotbox   Alt+V: play")
             return
         clip, gl = self.clip, self.use_gl()
@@ -1094,18 +1454,18 @@ class App:
             self.photo = None
             self.items["gl"] = c.create_image(0, 0, anchor="nw")
         views = self.items["views"] = []
-        thin = max(1.5, 1.6 * self.k)
+        thin = max(1, round(1.3 * self.k))  # as in Vivo VideoMocap
         for rect, which, pane in self.views():
             it = dict(rect=rect, which=which, pane=pane, grid=[], trail=[], bones={}, dots={})
             if not gl:
-                it["grid"] = [c.create_line(0, 0, 0, 0, fill=GRID) for _ in range(42)]
+                it["grid"] = [c.create_line(0, 0, 0, 0, fill=GRID) for _ in range(42 if self.v["grid"].get() else 0)]
                 if self.v["trail"].get():
                     it["trail"] = [c.create_line(0, 0, 0, 0, fill=(BEFORE, AFTER)[k], dash=(2, 3))
                                    for k in which for _ in clip.feet]
             for k in which if self.v["joints"].get() else ():
-                col = SKEL_COLOUR[k] if clip.refined else SKEL_PLAIN
-                it["bones"][k] = [c.create_line(0, 0, 0, 0, fill=col, width=thin) for _ in clip.bones]
-                it["dots"][k] = [c.create_oval(0, 0, 0, 0, fill=col, outline="#101010") for _ in clip.joints]
+                col = lambda j: SKEL_COLOUR[k] if len(which) == 2 else SKEL_HAND if j in clip.hand else SKEL_BODY
+                it["bones"][k] = [c.create_line(0, 0, 0, 0, fill=col(j), width=thin) for _, j in clip.bones]
+                it["dots"][k] = [c.create_oval(0, 0, 0, 0, fill=col(j), outline="") for j in clip.joints]
             views.append(it)
         rects = self.pane_rects()
         for it in views:
@@ -1114,14 +1474,16 @@ class App:
             if x0 != rects[it["pane"]][0]:
                 c.create_line(x0, y0, x0, y1, fill="#1c1c1c", width=2)
             label = "Original + Refined" if len(which) == 2 else ("Original", "Refined")[which[0]]
-            c.create_text(x0 + 14, y0 + 12, anchor="nw", text=label, font=(FONT, 12, "bold"),
+            c.create_text(x0 + 14, y0 + 12, anchor="nw", text=label, font=("Segoe UI Semibold", 9),
                           fill=TEXT if len(which) == 2 else (BEFORE, AFTER)[which[0]])
         self.items["frames"] = []
         for i, (x0, y0, x1, y1) in enumerate(rects):
             if len(rects) > 1:
-                c.create_text(x1 - 12, y0 + 12, anchor="ne", text=VIEW_NAMES[self.panes[i]["kind"]], fill="#b8b8b8",
-                              font=(FONT, 10))
                 self.items["frames"].append(c.create_rectangle(x0, y0, x1 - 1, y1 - 1, width=2))
+        # the X Y Z cross at the bottom right, as in the other programs: only with one perspective view
+        self.items["axes"] = [(axis, c.create_line(0, 0, 0, 0, fill=colour, width=1.8 * self.k),
+                               c.create_text(0, 0, text=name, fill=colour, font=(FONT, 7, "bold")))
+                              for name, axis, colour in AXES] if len(rects) == 1 and self.panes[0]["kind"] == "persp" else []
         self.mark_active()
         self.draw_toast()
         self.draw()
@@ -1179,15 +1541,20 @@ class App:
                           for i in range(-n, n + 1)] +
                          [[[gx - n * step, gy + i * step, clip.floor], [gx + n * step, gy + i * step, clip.floor]]
                           for i in range(-n, n + 1)])
+        # every fourth line brighter, the X axis red, the Y axis green
+        at = np.concatenate([gx + np.arange(-n, n + 1) * step, gy + np.arange(-n, n + 1) * step])
+        colours = [(GRID_Y if i <= 2 * n else GRID_X) if abs(p) < 0.01 * step else GRID_MAJOR if round(p / step) % 4 == 0 else GRID
+                   for i, p in enumerate(at)]
         if "gl" in self.items:
-            self.draw_gl(target, lines)
+            self.draw_gl(target, lines, colours)
         a, b = [p for p, _ in clip.bones], [j for _, j in clip.bones]
-        r = 2.6 * self.k
+        size = [(1.7 if j in clip.hand else 3.5) * self.k for j in clip.joints]
         for it in self.items["views"]:
             rect, pane = it["rect"], self.panes[it["pane"]]
             x0, y0, x1, y1 = rect
-            for item, seg in zip(it["grid"], self.project(lines, target, rect, pane)):
+            for item, seg, colour in zip(it["grid"], self.project(lines, target, rect, pane), colours):
                 c.coords(item, *self.clip_line(seg, rect))
+                c.itemconfigure(item, fill=colour)
             for k, items in it["bones"].items():
                 p = self.project(clip.P[k][f], target, rect, pane)
                 # keep each picture inside its own pane
@@ -1197,7 +1564,7 @@ class App:
                         c.coords(item, p[i, 0], p[i, 1], p[j, 0], p[j, 1])
                     else:
                         c.coords(item, -9, -9, -9, -9)
-                for item, j in zip(it["dots"][k], clip.joints):
+                for item, j, r in zip(it["dots"][k], clip.joints, size):
                     if inside[j]:
                         c.coords(item, p[j, 0] - r, p[j, 1] - r, p[j, 0] + r, p[j, 1] + r)
                     else:
@@ -1210,15 +1577,22 @@ class App:
                         t = t[(t[:, 0] >= x0) & (t[:, 0] <= x1) & (t[:, 1] >= y0) & (t[:, 1] <= y1)]
                         c.coords(it["trail"][i], *(t.ravel() if len(t) > 1 else (-9, -9, -9, -9)))
                         i += 1
+        if self.items["axes"]:
+            right, _, up = self.basis(self.panes[0])
+            x, y = c.winfo_width() - 48 * self.k, c.winfo_height() - 32 * self.k
+            for axis, line, name in self.items["axes"]:
+                dx, dy = float(np.dot(axis, right)) * self.k, -float(np.dot(axis, up)) * self.k
+                c.coords(line, x, y, x + 20 * dx, y + 20 * dy)
+                c.coords(name, x + 28 * dx, y + 28 * dy)
         self.draw_info()
 
-    def draw_gl(self, target, grid):
+    def draw_gl(self, target, grid, colours):
         from PIL import Image, ImageTk
         clip, c, f, gl = self.clip, self.canvas, self.frame, self.gl
         w, h = max(c.winfo_width(), 10), max(c.winfo_height(), 10)
         dist = 4.2 * clip.height
         near, far = 0.05 * dist, 30.0 * dist
-        gl.begin(w, h, (0.17, 0.17, 0.17))
+        gl.begin(w, h, (0.16, 0.17, 0.19))
         skinned = {}
         for it in self.items["views"]:
             (x0, y0, x1, y1), which, pane = it["rect"], it["which"], self.panes[it["pane"]]
@@ -1236,12 +1610,19 @@ class App:
                 proj[0, 0], proj[1, 1], proj[1, 3] = 2 * px / (x1 - x0), 2 * px / (y1 - y0), -0.1
                 proj[2, 2], proj[2, 3], proj[3, 3] = 2 / (near - far), (far + near) / (near - far), 1.0
             gl.viewport(it["rect"], view, proj)
-            gl.lines(grid, (0.26, 0.26, 0.26, 1.0))
-            for k in which:
+            if self.v["grid"].get():
+                for colour in (GRID, GRID_MAJOR, GRID_X, GRID_Y):
+                    some = grid[[c == colour for c in colours]]
+                    if len(some):
+                        gl.lines(some, (*(int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)), 1.0))
+            for k in which[::-1]:  # the refined one first: the see-through original shows only where it differs
                 if k not in skinned:
                     skinned[k] = clip.skin(k, f)
-                gl.mesh(*skinned[k], MESH_COLOUR[k] if clip.refined else MESH_PLAIN,
+                gl.mesh(*skinned[k], MESH_COLOUR[k] if len(which) == 2 else MESH_BODY if clip.stand_in else MESH_PLAIN,
                         0.55 if len(which) == 2 and k == 0 else 1.0)
+            if fwd[2] < 0:  # not seen from below
+                for k in which:
+                    gl.shadow(skinned[k][0], clip.floor + 0.001 * clip.unit)
             if self.v["trail"].get():
                 lo = max(0, f - int(2 * clip.fps))
                 for k in which:
@@ -1256,10 +1637,11 @@ class App:
 
     def draw_info(self):
         clip, f = self.clip, self.frame
-        text = f"Frame {f + clip.frame_start} / {self.range[1] + clip.frame_start}    {f / clip.fps:.2f} s"
+        text = f"{f + clip.frame_start} / {self.range[1] + clip.frame_start}    {f / clip.fps:5.2f} s"
         if clip.refined:
-            text += f"    Joint diff {clip.diff[f]:.1f} cm"
-        self.info.configure(text=text)
+            text = f"Joint diff {clip.diff[f]:.1f} cm      " + text
+        self.info.configure(text=text, width=max(22, len(text) + 2))
+        self.seek_bar.show(f, *self.range)
         self.move_head()
 
     # ------------------------------------------------------------------ timeline
@@ -1274,7 +1656,7 @@ class App:
         clip = self.clip
         w = max(t.winfo_width(), 10)
         if clip is None:
-            t.create_text(w / 2, 48, text="Timeline", fill="#555555", font=(FONT, 10))
+            t.create_text(w / 2, 48, text="Timeline", fill="#555555", font=(FONT, 9))
             return
         a, b = self.range  # the timeline shows the range in use, edge to edge
         lo, hi = clip.frame_start + a, clip.frame_start + b
@@ -1286,7 +1668,7 @@ class App:
         for label in range(first, hi + 1, nice):
             x = self.tl_x(label - clip.frame_start)
             t.create_line(x, 16, x, 24, fill=DIM)
-            t.create_text(x + 3, 2, anchor="nw", text=str(label), fill=DIM, font=("Consolas", 8))
+            t.create_text(x + 3, 2, anchor="nw", text=str(label), fill=DIM, font=(FONT, 8))
         minor = max(1, nice // 5)
         for label in range(-(-lo // minor) * minor, hi + 1, minor):
             x = self.tl_x(label - clip.frame_start)
@@ -1302,7 +1684,7 @@ class App:
         # foot contacts
         y = 58
         for side, mask in sorted(clip.contact.items()):
-            t.create_text(x0 - 10, y + 4, text=side, fill=DIM, font=("Consolas", 7))
+            t.create_text(x0 - 10, y + 4, text=side, fill=DIM, font=(FONT, 7))
             edge = np.flatnonzero(np.diff(np.concatenate([[0], mask.astype(np.int8), [0]])))
             for s, e in zip(edge[::2], edge[1::2]):
                 s, e = max(int(s), a), min(int(e), b + 1)
@@ -1349,20 +1731,29 @@ class App:
 
     def pause(self):
         self.playing = False
-        self.play_btn.configure(text="▶ Play")
+        self.show_play()
 
     def step(self, d):
         self.pause()
         self.set_frame(self.frame + d)
 
-    def toggle(self):
+    def show_play(self):
+        """The button of the direction that is playing shows pause."""
+        self.play_btn.configure(image=self.icons["pause" if self.playing and self.direction > 0 else "play"])
+        self.reverse_btn.configure(image=self.icons["pause" if self.playing and self.direction < 0 else "reverse"])
+
+    def toggle(self, direction=1):
+        """Play in a direction (1 forward, -1 backwards), or pause when it is already playing that way."""
         if self.clip is None:
             return
-        self.playing = not self.playing
-        self.play_btn.configure(text="⏸ Pause" if self.playing else "▶ Play")
+        self.playing = not (self.playing and direction == self.direction)
+        self.direction = direction
+        self.show_play()
         self.acc, self.last_tick = 0.0, time.perf_counter()
-        if self.playing and self.frame >= self.range[1]:
+        if self.playing and direction > 0 and self.frame >= self.range[1]:
             self.set_frame(self.range[0])
+        elif self.playing and direction < 0 and self.frame <= self.range[0]:
+            self.set_frame(self.range[1])
 
     def tick(self):
         now = time.perf_counter()
@@ -1371,9 +1762,12 @@ class App:
             n = int(self.acc)
             if n:
                 self.acc -= n
-                if self.frame + n >= self.range[1]:
+                (a, b), f = self.range, self.frame + n * self.direction
+                if self.v["loop"].get():
+                    f = a + (f - a) % (b - a + 1)
+                elif f >= b if self.direction > 0 else f <= a:
                     self.pause()
-                self.set_frame(self.frame + n)
+                self.set_frame(f)
         self.last_tick = now
         self.root.after(15, self.tick)
 
@@ -1405,17 +1799,20 @@ class App:
         self.mark_active()
 
     def moved(self, e):
-        """Mouse travel since the last event, or None when Alt is not held (the camera only moves with Alt)."""
+        """Mouse travel since the last event, or None when nothing is open."""
         dx, dy = e.x - self.last[0], e.y - self.last[1]
         self.last = (e.x, e.y)
-        return (dx, dy) if e.state & ALT and self.clip is not None else None
+        return (dx, dy) if self.clip is not None else None
 
     def drag(self, e):
-        """Alt + left drag: tumble the camera, all the way round, also to below the floor.
+        """Left drag: tumble the camera, all the way round, also to below the floor. A flat view (top, front, ...)
+        is moved instead, as in the other programs.
 
-        A flat view (top, front, ...) that is tumbled becomes a perspective view and starts turning
-        from where it was looking, so there is no need to go through the menu to leave it.
+        With Alt held, a flat view that is tumbled becomes a perspective view and starts turning from
+        where it was looking, so there is no need to go through the menu to leave it.
         """
+        if self.panes[self.active]["kind"] != "persp" and not e.state & ALT:
+            return self.pan(e)
         d, pane = self.moved(e), self.panes[self.active]
         if d is None or not (d[0] or d[1]):
             return
@@ -1431,7 +1828,7 @@ class App:
         self.draw()
 
     def pan(self, e):
-        """Alt + middle drag: track. All panes look at the same spot, so they move together."""
+        """Middle or right drag: track. All panes look at the same spot, so they move together."""
         d = self.moved(e)
         if d is None:
             return
@@ -1449,7 +1846,9 @@ class App:
         self.draw()
 
     def dolly(self, e):
-        """Alt + right drag: closer when dragging right or up, further when dragging left or down."""
+        """Alt + right drag: closer when dragging right or up, further when dragging left or down. Without Alt: pan."""
+        if not e.state & ALT:
+            return self.pan(e)
         d = self.moved(e)
         if d is None:
             return
@@ -1516,11 +1915,11 @@ class App:
             for key, text in choices:
                 b = tk.Button(line, text=text, command=lambda key=key: command(key), relief="flat", bd=0, takefocus=0,
                               bg=HOT_BTN, fg="#eeeeee", activebackground="#5a5a5a", activeforeground="#ffffff",
-                              font=(FONT, 10), padx=9, pady=4, cursor="hand2")
+                              font=(FONT, 9), padx=9, pady=4, cursor="hand2")
                 b.pack(side="left", padx=2)
                 self.hot_buttons.append((kind, key, b))
         row("Layout", LAYOUTS, self.set_layout, "layout")
-        mid = self.hot_mid = tk.Label(box, text="VIEW", bg="#555555", fg="#ffffff", font=(FONT, 11, "bold"),
+        mid = self.hot_mid = tk.Label(box, text="VIEW", bg="#555555", fg="#ffffff", font=("Segoe UI Semibold", 9),
                                       padx=26, pady=9, cursor="fleur")
         mid.pack(pady=(6, 2))
         tk.Label(box, text="Press and drag:  ↑ Persp   ← Top   ↓ Front   → Side", bg=HOT_BG, fg="#9a9a9a",
@@ -1543,7 +1942,7 @@ class App:
         x = m.winfo_rootx() + m.winfo_width() // 2 - c.winfo_rootx()
         y = m.winfo_rooty() + m.winfo_height() // 2 - c.winfo_rooty()
         for kind, text, dx, dy in MARKS:
-            lab = tk.Label(c, text=text, bg="#1e1e1e", fg="#ffffff", font=(FONT, 10), padx=10, pady=5,
+            lab = tk.Label(c, text=text, bg="#1e1e1e", fg="#ffffff", font=(FONT, 9), padx=10, pady=5,
                            highlightthickness=1, highlightbackground="#777777")
             lab.place(x=x + dx * self.k, y=y + dy * self.k, anchor="center")
             lab.lift()
@@ -1582,8 +1981,18 @@ class App:
     # ------------------------------------------------------------------ jobs
     def say(self, text):
         self.log.configure(state="normal")
-        self.log.insert("end", text + "\n")
+        for line in text.split("\n"):
+            if line.strip():
+                low = line.strip().lower()
+                self.log.insert("end", time.strftime("[%H:%M:%S] "), "time")
+                self.log.insert("end", line + "\n", "error" if low.startswith(("error", "fail", "traceback"))
+                                else "warn" if low.startswith("warning") else "")
         self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def clear_log(self):
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
 
     def pump(self):
@@ -1604,6 +2013,8 @@ class App:
         except queue.Empty:
             pass
         self.root.after(100, self.pump)
+        if self.root.grab_current() is None:  # not while a window of its own waits for an answer
+            self.open_from_studio()
 
     def arguments(self):
         v = self.v
@@ -1633,8 +2044,9 @@ class App:
         cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "--python",
                os.path.join(HERE, "blender_entry.py"), "--", *self.arguments(), *self.frame_args(), *self.range_args()]
         data, result = self.key + "_refined.npz", self.key + "_result.npz"
-        self.result = None
+        self.result, self.kept = None, False
         self.export_btn.configure(state="disabled")
+        self.keep_btn.configure(state="disabled")
         ran_on = self.range
 
         def done():
@@ -1643,23 +2055,63 @@ class App:
                 self.result = result
                 self.refined_range = ran_on
                 self.export_btn.configure(state="normal")
+                self.keep_btn.configure(state="normal")
                 self.show(data)
         self.begin([("Refining", cmd)], done)
+
+    def can_write(self):
+        """True if the refinement on screen can be written, for Export and Confirm."""
+        if self.busy or not refine.find_blender() or not self.result:
+            return False
+        done_on = self.refined_range
+        if done_on and not (done_on[0] <= self.range[0] and self.range[1] <= done_on[1]):
+            messagebox.showinfo("Lissom Motion Refine", "The current range contains frames that were not refined.\n"
+                                                        "Run refine again, then export.")
+            return False
+        return True
+
+    def write_command(self, out):
+        cmd = [refine.find_blender(), "-b", "--factory-startup", "--python-exit-code", "1", "--python",
+               os.path.join(HERE, "blender_entry.py"), "--", self.v["input"].get().strip('" '), out, "--apply", self.result,
+               *self.frame_args(), *self.range_args()]
+        first = self.number(self.v["start_at"].get(), whole=True)
+        return cmd if first is None else cmd + ["--start-at", str(first)]
+
+    def confirm(self):
+        """Inside Actorsmith Studio: the refinement on screen goes into its library."""
+        if not self.can_write():
+            return
+        stem = os.path.splitext(os.path.basename(self.v["input"].get().strip('" ')))[0]
+        out = self.key + "_confirm.fbx"
+
+        def done():
+            try:
+                name = studio_link.keep("motions", stem + "_refined", out, "Lissom Motion Refine")
+                self.kept = True
+                self.say(f"Confirmed. It is under My Motions on the left: {name}")
+                self.show_toast("✔ Confirmed · " + name)
+            except OSError as e:
+                messagebox.showerror("Lissom Motion Refine", f"The motion could not be confirmed.\n\n{e}")
+            for path in (out, os.path.splitext(out)[0] + "_report.json"):
+                if os.path.isfile(path):
+                    os.remove(path)
+        self.begin([("Confirming", self.write_command(out))], done)
+
+    def open_from_studio(self):
+        """Opens what was picked in Actorsmith Studio's list."""
+        wanted = studio_link.receive()
+        if wanted:
+            self.dropped([wanted[1]])
 
     def export(self):
         """Write the refinement that is on screen to a file the user picks."""
         inp = self.v["input"].get().strip('" ')
-        blender = refine.find_blender()
-        if self.busy or not blender or not self.result:
+        if not self.can_write():
             return
-        done_on = self.refined_range
-        if done_on and not (done_on[0] <= self.range[0] and self.range[1] <= done_on[1]):
-            return messagebox.showinfo("Lissom Motion Refine", "The current range contains frames that were not refined.\n"
-                                                "Run refine again, then export.")
         stem, ext = os.path.splitext(os.path.basename(inp))
         ext = ext.lower() if ext.lower() in EXPORT_TYPES else ".fbx"
         order = sorted(SAVE_FILTER, key=lambda t: t[1] != "*" + ext)
-        out = filedialog.asksaveasfilename(title="Export Refined Motion", initialdir=os.path.dirname(inp),
+        out = filedialog.asksaveasfilename(title="Export Refined Motion", initialdir=studio_link.outside(os.path.dirname(inp)),
                                            initialfile=stem + "_refined" + ext, defaultextension=ext, filetypes=order)
         if not out:
             return
@@ -1668,13 +2120,6 @@ class App:
             return messagebox.showerror("Lissom Motion Refine", "The source file cannot be overwritten. Choose another name.")
         if not out.lower().endswith(EXPORT_TYPES):
             return messagebox.showerror("Lissom Motion Refine", "Export formats: " + ", ".join(EXPORT_TYPES))
-        cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1", "--python",
-               os.path.join(HERE, "blender_entry.py"), "--", inp, out, "--apply", self.result,
-               *self.frame_args(), *self.range_args()]
-        first = self.number(self.v["start_at"].get(), whole=True)
-        if first is not None:
-            cmd += ["--start-at", str(first)]
-
         def done():
             self.exported = out
             try:
@@ -1682,7 +2127,7 @@ class App:
                 shutil.copyfile(os.path.splitext(self.result)[0] + "_report.json", os.path.splitext(out)[0] + "_report.json")
             except OSError:
                 pass
-        self.begin([("Exporting", cmd)], done)
+        self.begin([("Exporting", self.write_command(out))], done)
 
     def open_blender(self):
         """Build a scene with the original and the result side by side and open it in Blender."""
@@ -1731,20 +2176,20 @@ class App:
         row = field("Interpret frame rate", "For files whose fps is wrong. Keys stay where they are and only the fps changes, "
                                       "so playback speed and length in seconds change.")
         fps_as = tk.StringVar(value=v["fps_as"].get() or as_file)
-        ttk.Combobox(row, values=[as_file] + rates, textvariable=fps_as, width=12).pack(side="right")
+        ttk.Combobox(row, font=(FONT, 9), values=[as_file] + rates, textvariable=fps_as, width=12).pack(side="right")
         row = field("Convert frame rate", "Keeps length in seconds and speed, changes the number of frames. E.g. 60 fps to 30 fps. "
                                       "Frames are resampled, so the file is read again.")
         fps_to = tk.StringVar(value=v["fps_to"].get() or no_change)
-        ttk.Combobox(row, values=[no_change] + rates, textvariable=fps_to, width=12).pack(side="right")
+        ttk.Combobox(row, font=(FONT, 9), values=[no_change] + rates, textvariable=fps_to, width=12).pack(side="right")
         row = field("Range", "Only this range is played, refined and exported. Same values as the range fields under the timeline.")
         b = tk.StringVar(value=v["range_b"].get())
         a = tk.StringVar(value=v["range_a"].get())
-        ttk.Entry(row, textvariable=b, width=7, justify="center").pack(side="right")
+        ttk.Entry(row, font=(FONT, 9), textvariable=b, width=7, justify="center").pack(side="right")
         ttk.Label(row, text="–", style="File.TLabel").pack(side="right", padx=int(4 * k))
-        ttk.Entry(row, textvariable=a, width=7, justify="center").pack(side="right")
+        ttk.Entry(row, font=(FONT, 9), textvariable=a, width=7, justify="center").pack(side="right")
         row = field("Start frame number on export", "The number given to the first exported frame. The motion is unchanged; only the numbers shift.")
         start_at = tk.StringVar(value=v["start_at"].get() or keep_no)
-        ttk.Combobox(row, values=[keep_no, "0", "1"], textvariable=start_at, width=12).pack(side="right")
+        ttk.Combobox(row, font=(FONT, 9), values=[keep_no, "0", "1"], textvariable=start_at, width=12).pack(side="right")
 
         def apply():
             new = {}
@@ -1772,14 +2217,16 @@ class App:
                     parent=win):
                 return
             win.destroy()
-            v["start_at"].set(new["start_at"])
             if reload:
+                v["start_at"].set(new["start_at"])
                 v["fps_as"].set(new["fps_as"])
                 v["fps_to"].set(new["fps_to"])
                 self.result = self.exported = None  # already confirmed
                 self.open_input(v["input"].get(), keep=True)  # the frames change, so the range starts over
             else:
-                self.set_range(min(first, last) - clip.frame_start, max(first, last) - clip.frame_start)
+                with self.history.group("Frame Settings"):
+                    v["start_at"].set(new["start_at"])
+                    self.set_range(min(first, last) - clip.frame_start, max(first, last) - clip.frame_start)
 
         row = ttk.Frame(box)
         row.pack(fill="x", pady=(int(16 * k), 0))
@@ -1795,9 +2242,15 @@ class App:
         win.grab_set()
         self.frame_window = win
 
-    def set_status(self, text, kind="idle"):
-        bg, fg = self.status_colours[kind]
-        self.status.configure(text=text, bg=bg, fg=fg)
+    def set_status(self, text, kind="ready"):
+        self.status.configure(text=text, fg=self.status_colours[kind])
+
+    def set_progress(self, part):
+        self.part = part
+        self.progress.delete("all")
+        if part > 0:
+            self.progress.create_rectangle(0, 0, int(self.progress.winfo_width() * part), self.progress.winfo_height(), fill=theme.C["accent"], outline="")
+        self.percent.configure(text=f"{100 * part:.0f}%" if part > 0 else "")
 
     def show_toast(self, text, seconds=8.0):
         """A banner over the viewport that goes away by itself."""
@@ -1812,7 +2265,7 @@ class App:
             self.toast = None
             return
         w = max(c.winfo_width(), 10)
-        t = c.create_text(w / 2, 34 * self.k, text=self.toast[0], fill="#ffffff", font=(FONT, 13, "bold"), tags="toast")
+        t = c.create_text(w / 2, 34 * self.k, text=self.toast[0], fill="#ffffff", font=("Segoe UI Semibold", 11), tags="toast")
         x0, y0, x1, y1 = c.bbox(t)
         pad = 14 * self.k
         box = c.create_rectangle(x0 - pad, y0 - pad * 0.6, x1 + pad, y1 + pad * 0.6, fill="#238636", outline="", tags="toast")
@@ -1830,19 +2283,20 @@ class App:
         lo, hi = self.span
         self.shown = max(self.shown, lo)
         self.shown += (hi - self.shown) * 0.012
-        self.progress["value"] = 1000 * self.shown
-        self.set_status(f"{self.job_title}…  {100 * self.shown:.0f}%  ({time.perf_counter() - self.started:.0f} s)"
+        self.set_progress(self.shown)
+        self.set_status(f"{self.job_title}…  ({time.perf_counter() - self.started:.0f} s)"
                         + (f"\n{self.stage}" if self.stage else ""), "busy")
         self.root.after(100, self.elapsed)
 
     def begin(self, jobs, done):
         self.job_title, self.stage, self.started = jobs[0][0], "", time.perf_counter()
         self.span, self.shown = (0.0, 0.03), 0.0
-        self.progress["value"] = 0
+        self.set_progress(0)
         self.root.after(0, self.elapsed)
         self.busy, self.cancelled = True, False
         self.run_btn.configure(state="disabled")
         self.export_btn.configure(state="disabled")
+        self.keep_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.lock_options(True)
         threading.Thread(target=self.work, args=(jobs, done), daemon=True).start()
@@ -1869,38 +2323,42 @@ class App:
                 return self.q.put(("done", ("Stopped.", None)))
             if code:
                 self.q.put(("log", "\n".join(tail)))
-                return self.q.put(("done", (f"{title} failed. See the log.", None)))
+                return self.q.put(("done", (f"{title} failed: {plain_reason(tail)}", None)))
         self.q.put(("done", (None, done)))
 
     def finish(self, text, done):
         self.busy, self.proc = False, None
+        if done is None:
+            self.loaded()
         self.run_btn.configure(state="normal")
         self.export_btn.configure(state="normal" if self.result else "disabled")
+        self.keep_btn.configure(state="normal" if self.result else "disabled")
         self.stop_btn.configure(state="disabled")
         self.lock_options(False)
         took = time.perf_counter() - self.started
-        self.progress["value"] = 1000 if done else 0
+        self.set_progress(1 if done else 0)
         if text:
             self.say(text)
-            self.set_status(("■ " if "Stopped" in text else "✖ ") + text, "idle" if "Stopped" in text else "fail")
+            self.set_status(text, "ready" if "Stopped" in text else "fail")
             if self.clip is None:
-                self.file_label.configure(text="Could not load the file. See the log.")
+                self.file_label.configure(text="Could not load the file.")
         if done:
             done()
-            stamp = time.strftime("%H:%M:%S")
             if self.job_title == "Refining" and self.result:
-                self.set_status(f"✔ Refine done  ({took:.0f} s, {stamp})\nNot saved yet. Click Export when you like it.", "ok")
-                self.show_toast("✔ Refine done · check the result, then click Export")
+                self.set_status(f"Refine done  ({took:.0f} s)\nNot saved yet. Click {CLICK} when you like it.", "ok")
+                self.show_toast("✔ Refine done · check the result, then click " + CLICK)
                 self.root.bell()
                 flash(self.root)
             elif self.job_title == "Exporting":
-                self.set_status(f"✔ Export done  ({stamp})\n{os.path.basename(self.exported)}", "ok")
+                self.set_status(f"Export done\n{os.path.basename(self.exported)}", "ok")
                 self.say(f"Saved: {self.exported}")
                 self.show_toast("✔ Export done · " + os.path.basename(self.exported))
                 self.root.bell()
                 flash(self.root)
+            elif self.job_title == "Confirming":
+                self.set_status("Confirmed\nIt is under My Motions on the left." if self.kept else "Ready", "ok" if self.kept else "ready")
             else:
-                self.set_status("Idle" if self.job_title != "Loading" else "Loaded · choose options and click Run Refine")
+                self.set_status("Ready" if self.job_title != "Loading" else "Loaded · choose options and click Run Refine")
 
     def summary(self, out):
         lines = ["Refine result (not saved yet)"]
@@ -1914,9 +2372,17 @@ class App:
             if r.get("noise_mm") is not None:
                 s_ = r.get("strength", 1.0)
                 kind = "clean capture" if s_ < 0.15 else "rough capture" if s_ > 0.85 else "medium quality"
-                lines.append(f"  Data quality: {kind} (jitter about {r['noise_mm']:.2f} mm) → strength {100 * s_:.0f}%")
+                lines.append(f"  Data quality: {kind} (jitter about {r['noise_mm']:.2f} mm"
+                             + (f", feet at rest sway {r['foot_sway_mm']:.1f} mm" if r.get("foot_sway_mm") is not None else "")
+                             + f") → strength {100 * s_:.0f}%")
+                if r.get("unseen_filled"):
+                    lines.append(f"  Arms the camera hardly saw: {r['unseen_filled']} poses follow the movement around them")
+                if r.get("pops_repaired"):
+                    lines.append(f"  Sudden leaps of a joint: {r['pops_repaired']} repaired")
                 if s_ < 0.15:
                     lines.append("    The source is already clean: jitter removal and foot locking were skipped.")
+                    lines.append("    There is nothing to repair, so this file can be used as it is (a take from Vivo VideoMocap")
+                    lines.append("    was already cleaned there). To smooth it further, turn off 'Adapt strength to data quality' and run again.")
                     if isinstance(r.get("physics"), dict):
                         lines.append("    Physics simulation was on and was applied. On a clean capture it can be less")
                         lines.append("    accurate than the source: keep it off unless the body lies on the floor.")
@@ -1942,8 +2408,35 @@ class App:
             self.proc.terminate()
 
     def close(self):
+        if self.busy:
+            if not messagebox.askyesno("Lissom Motion Refine", "A job is still running.\nStop it and quit?", default="no", icon="warning"):
+                return
+        elif self.unsaved() and not messagebox.askyesno(
+                "Lissom Motion Refine", "The refined result has not been exported yet.\nQuit without exporting?", default="no", icon="warning"):
+            return
         self.stop()
         self.root.destroy()
+
+
+REASONS = (
+    ("no animation", "this file has no animation in it."),
+    ("no armature", "this file has no skeleton in it."),
+    ("not a valid", "the file is damaged or is not what its name says."),
+    ("unsupported", "this kind of file cannot be read."),
+    ("version", "the file is of a version that cannot be read (ASCII or very old FBX)."),
+    ("memory", "the computer ran out of memory."),
+)
+
+
+def plain_reason(lines):
+    """What went wrong, in a sentence. The full text is in the log."""
+    said = [line.strip() for line in lines if line.strip() and not line.startswith((" ", "Blender ", "Traceback", "read ", "Error: Python"))]
+    text = " ".join(lines).lower()
+    for mark, reason in REASONS:
+        if mark in text:
+            return reason
+    errors = [line for line in said if "error" in line.lower() or "exit" in line.lower()] or said
+    return (re.sub(r"^[\w.]*(Error|Exit|Exception):\s*", "", errors[-1])[:160] if errors else "Blender ended without a message.")
 
 
 def selftest(app, root, args):

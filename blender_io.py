@@ -145,7 +145,8 @@ def extract(arm, progress=None):
     act = arm.animation_data.action if arm.animation_data else None
     if act is None:
         raise RuntimeError("the armature has no animation")
-    f0, f1 = int(np.floor(act.frame_range[0])), int(np.ceil(act.frame_range[1]))
+    # an FBX stores times as whole ticks: frame 2 can come back as 1.9999999, which is not a frame of its own
+    f0, f1 = int(np.floor(act.frame_range[0] + 0.01)), int(np.ceil(act.frame_range[1] - 0.01))
     bones = sorted(arm.data.bones, key=lambda b: len(b.parent_recursive))
     names = [b.name for b in bones]
     index = {n: i for i, n in enumerate(names)}
@@ -269,9 +270,50 @@ def check_applied(arm, names, pose, frame_start, samples=7):
     return err
 
 
+class rest_pose_in_fbx:
+    """While this is active, Blender's FBX writer stores the skeleton in its rest pose.
+
+    It normally stores the pose of the current frame. A file without a mesh has no other record of the rest pose, so a
+    program that opens it takes that frame (someone in the middle of a dance) for the character's T-pose.
+    The animation is unaffected: it has been sampled before the objects are written.
+    """
+
+    def __enter__(self):
+        self.module = None
+        try:
+            from io_scene_fbx import export_fbx_bin
+            self.original = export_fbx_bin.fbx_objects_elements
+        except (ImportError, AttributeError) as e:
+            print("FBX rest pose: this Blender has another FBX writer, its own way is used:", e)
+            return self
+
+        def in_rest_pose(root, scene_data):
+            arms = [o.data for o in bpy.context.scene.objects if o.type == "ARMATURE"]
+            was = [a.pose_position for a in arms]
+            for a in arms:
+                a.pose_position = "REST"
+            bpy.context.view_layer.update()
+            try:
+                return self.original(root, scene_data)
+            finally:
+                for a, p in zip(arms, was):
+                    a.pose_position = p
+                bpy.context.view_layer.update()
+
+        self.module = export_fbx_bin
+        export_fbx_bin.fbx_objects_elements = in_rest_pose
+        return self
+
+    def __exit__(self, *_):
+        if self.module is not None:
+            self.module.fbx_objects_elements = self.original
+        return False
+
+
 def export_fbx(path):
-    bpy.ops.export_scene.fbx(
-        filepath=path, use_selection=False, add_leaf_bones=False,
-        bake_anim=True, bake_anim_use_all_bones=True, bake_anim_use_nla_strips=False,
-        bake_anim_use_all_actions=False, bake_anim_force_startend_keying=True,
-        bake_anim_step=1.0, bake_anim_simplify_factor=0.0)
+    with rest_pose_in_fbx():
+        bpy.ops.export_scene.fbx(
+            filepath=path, use_selection=False, add_leaf_bones=False,
+            bake_anim=True, bake_anim_use_all_bones=True, bake_anim_use_nla_strips=False,
+            bake_anim_use_all_actions=False, bake_anim_force_startend_keying=True,
+            bake_anim_step=1.0, bake_anim_simplify_factor=0.0)

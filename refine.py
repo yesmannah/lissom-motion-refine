@@ -22,7 +22,7 @@ def find_blender():
     if exe:
         return exe
     found = sorted(glob.glob(r"C:\Program Files\Blender Foundation\*\blender.exe"), reverse=True)
-    # Blender 3.6 first: the version the package ships and the other Character Studio tools use
+    # Blender 3.6 first: the version the package ships and the other Actorsmith Studio tools use
     found.sort(key=lambda p: "Blender 3.6" not in p)
     return found[0] if found else None
 

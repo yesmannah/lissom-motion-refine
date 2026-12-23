@@ -135,14 +135,21 @@ def repair(L, rest, names, parents, log=print, motion=1.0, fps=30.0, obj=None):
     motion scales the procedural finger movement; 0 leaves the hand static.
     """
     hands = find_hands(names, parents)
-    fixed = []
+    fixed, mirrored = [], []
     L = L.copy()
+    G = X.fk(L, parents) if hands else None
     F = L.shape[0]
     P = X.world_points(X.fk(L, parents), obj) if (motion > 0 and obj is not None and hands) else None
     for side, hand in hands.items():
         joints = [j for f, chain in hand.items() if f != "wrist" for j in chain]
         moving = np.abs(L[:, joints, :3, :3] - L[:1, joints, :3, :3]).max()
         if moving > 1e-3:
+            continue
+        if min(np.linalg.det(m[:, joints + [hand["wrist"]], :3, :3]).min() for m in (L, G)) <= 0:
+            # Mirrored by a negative scale the bones do not have at rest: a pose made from the rest shape would
+            # throw the fingers across the scene.
+            mirrored.append(side)
+            log(f"fingers: {side} hand is mirrored by a negative scale, left as captured")
             continue
         curl = None
         if motion > 0 and F > 1:
@@ -155,6 +162,6 @@ def repair(L, rest, names, parents, log=print, motion=1.0, fps=30.0, obj=None):
         log(f"fingers: {side} hand has no finger motion, set to a relaxed pose ({len(joints)} joints)"
             + (f", with subtle procedural motion x{motion:g}" if curl else ""))
     for side in hands:
-        if side not in fixed:
+        if side not in fixed and side not in mirrored:
             log(f"fingers: {side} hand is animated, left as captured")
     return L, fixed

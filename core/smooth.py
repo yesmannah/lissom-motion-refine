@@ -20,6 +20,54 @@ def hampel(x, k=3, nsig=4.0, eps=1e-4):
     return np.where(bad, med, x)
 
 
+def find_pops(step, dist, longest, least, ratio=3.0):
+    """Runs of frames that leap away and leap back: [(channel, first, end_exclusive)].
+
+    `step` [F, C] is the change from the frame before, `dist(a, b)` [C] the distance between two frames. Real movement
+    has to speed up and slow down, so the frames next to a fast one are fast too. A tracking error is there from one
+    frame to the next and gone the same way, while the motion on both sides of it is calm and carries on together.
+    """
+    F, C = step.shape
+    found, taken = [], np.zeros((F + 1, C), bool)
+    if F < 7:
+        return found
+    big = step > least
+    for n in range(1, min(longest, F - 5) + 1):
+        f = np.arange(3, F - n - 2)
+        calm = np.maximum(np.maximum(step[f - 1], step[f - 2]), np.maximum(step[f + n + 1], step[f + n + 2]))
+        enter, leave = step[f], step[f + n]
+        hit = big[f] & big[f + n] & (np.minimum(enter, leave) > ratio * calm + 0.25 * least)
+        for i, c in zip(*np.nonzero(hit)):
+            s, e = int(f[i]), int(f[i]) + n
+            if taken[s:e, c].any():
+                continue
+            across = dist(s - 1, e)[c]
+            away = max(max(dist(s - 1, k)[c], dist(e, k)[c]) for k in range(s, e))
+            if across < 0.5 * away:
+                found.append((int(c), s, e))
+                taken[s:e, c] = True
+    return found
+
+
+def bridge(x, s, e):
+    """Fill frames [s, e) of x [F, C] with a curve that carries on the movement before and after them."""
+    n = e - s + 1.0
+    u = ((np.arange(s, e) - s + 1.0) / n)[:, None]
+    m0, m1 = (x[s - 1] - x[s - 3]) / 2 * n, (x[e + 2] - x[e]) / 2 * n
+    return ((2 * u ** 3 - 3 * u ** 2 + 1) * x[s - 1] + (u ** 3 - 2 * u ** 2 + u) * m0
+            + (3 * u ** 2 - 2 * u ** 3) * x[e] + (u ** 3 - u ** 2) * m1)
+
+
+def lean(x, weight, stiffness):
+    """The smoothest curve through x [F, C] that heeds each frame by its `weight` [F]: frames with little weight follow
+    their neighbours' movement (a curve of least bending, minimising sum w (x - y)^2 + stiffness * sum y''^2)."""
+    F = len(x)
+    if F < 4:
+        return x
+    D = np.diff(np.eye(F), 2, axis=0)
+    return np.linalg.solve(np.diag(weight) + stiffness * D.T @ D, weight[:, None] * x)
+
+
 def savgol(x, window, order=3):
     """Savitzky-Golay smoothing: a local polynomial fit, which keeps the
     height of peaks far better than a moving average of the same width."""

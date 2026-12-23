@@ -1,6 +1,6 @@
 """Refine a motion file in the shared skeleton-motion format (.npz), without Blender.
 
-The format (also what --dump writes, and what Vivo VideoMocap and the other Character Studio tools exchange):
+The format (also what --dump writes, and what Vivo VideoMocap and the other Actorsmith Studio tools exchange):
     names    [J]            joint names, every parent before its children
     parents  [J]            parent index, -1 for the root
     rest     [J, 4, 4]      rest matrices in armature space

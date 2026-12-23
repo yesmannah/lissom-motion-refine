@@ -9,7 +9,8 @@ poses. Open a motion file, compare the original and the refined motion side by s
 ## What it does
 
 - **Remove pops**: single-frame spikes are detected and repaired.
-- **Jitter removal**: temporal smoothing, with the strength adapted to how noisy the file is.
+- **Jitter removal**: temporal smoothing, with the strength adapted to how noisy the file is (frame-to-frame shaking, and how far feet sway even at their stillest).
+- **Leap repair**: a joint that jumps away for up to 0.4 s and back again (a tracking error) is bridged, also in an otherwise clean file.
   Clean mocap is left almost untouched.
 - **Lock feet**: feet in contact with the floor stay planted; sliding and floating are removed.
 - **Loosen stiff fingers**: fingers the capture did not track get a natural, subtle motion.
@@ -19,7 +20,9 @@ poses. Open a motion file, compare the original and the refined motion side by s
 - A check after every run: bone lengths are kept as in the source, and the result is tested for
   new pops before it is shown.
 
-The viewer has Maya-style navigation (Alt + mouse), split views, a hotbox on the space bar, a
+**Ctrl+Z** undoes a change of the options, the range or the frame settings, **Ctrl+Shift+Z** or **Ctrl+Y** redoes it (also in the Refine menu). Refined results and files are not part of it.
+
+The viewer has plain mouse navigation (drag, right drag, wheel) and Maya-style navigation (Alt + mouse), split views, a hotbox on the space bar, a
 timeline with foot contacts and the per-frame difference, and a range slider. Frame rate can be
 reinterpreted or converted on load, and a frame range can be refined and exported on its own.
 
@@ -60,9 +63,12 @@ Without the window:
     python refine.py motion.npz output.npz [options]
     python refine.py --help
 
-A `.npz` is a motion file in the skeleton-motion format shared with Vivo VideoMocap and the other Character
+A `.npz` is a motion file in the skeleton-motion format shared with Vivo VideoMocap and the other Actorsmith
 Studio tools (joint names and parents, rest and posed matrices, a Z-up world in metres, fps; see
-`motion_entry.py`). It is refined without Blender, and only needs numpy.
+`motion_entry.py`). It is refined without Blender, and only needs numpy. It may carry `seen` (frames x joints, 0..1):
+how well the camera saw what sets each joint's rotation. Short stretches of low values then follow the movement before
+and after instead of the capture's guess, and so do, more weakly, the few frames on either side, which a capture that
+smooths over time has pulled along. Vivo VideoMocap fills it in for the arms.
 
 A small synthetic test clip is in `test_data/noisy.fbx` (made by `tools/make_test_fbx.py`).
 
@@ -78,7 +84,8 @@ the zip and the setup program. The `.exe` files are compiled from `tools/launche
 
 | Path | Contents |
 | --- | --- |
-| `gui.py`, `theme.py`, `glview.py`, `mannequin.py` | the window, its look, the OpenGL viewport |
+| `gui.py`, `theme.py`, `glview.py` | the window, its look, the OpenGL viewport |
+| `body.py`, `mannequin.py` | the figure for files without a mesh: the body of the Vivo VideoMocap next to this program, else a simpler one |
 | `refine.py` | command-line launcher; starts Blender in the background (or, for a `.npz`, refines it directly) |
 | `cli.py`, `motion_entry.py` | the command-line options; refining a motion `.npz` in the shared format |
 | `blender_entry.py`, `blender_io.py` | the part that runs inside Blender: import, sampling, export |
