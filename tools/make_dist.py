@@ -33,7 +33,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = ["gui.py", "bar_icons.py", "refine.py", "cli.py", "blender_entry.py", "motion_entry.py", "blender_io.py", "glview.py", "history.py", "body.py", "mannequin.py", "studio_link.py", "theme.py", "icon.ico", "VERSION"]
 APP_DIRS = ["core", "tools"]
 # conda packages that make up a working Python with tkinter
-CONDA = ["python", "tk", "libffi", "openssl", "libsqlite", "bzip2", "liblzma", "libzlib", "zlib", "libexpat",
+CONDA = ["python", "tk", "libffi", "openssl", "libsqlite", "bzip2", "liblzma", "libzlib", "libexpat",
          "vc14_runtime", "vcomp14", "ucrt"]
 SITE = ["numpy", "glfw", "OpenGL", "PIL", "mujoco", "absl", "etils", "typing_extensions.py"]
 SITE_TORCH = ["torch", "functorch", "torchgen", "sympy", "mpmath", "networkx", "jinja2", "markupsafe", "filelock",
@@ -206,6 +206,8 @@ def main():
 
     if not a.app_only:
         copy_python(env, os.path.join(dist, "python"), a.torch)
+        for libs in glob.glob(os.path.join(env, "Lib", "site-packages", "*.libs")):  # DLLs of packages from pip (numpy.libs)
+            shutil.copytree(libs, os.path.join(dist, "python", "Lib", "site-packages", os.path.basename(libs)))
         print(f"python   {size_mb(os.path.join(dist, 'python')):7.0f} MB  (from {env})")
         copy_blender(os.path.dirname(blender), os.path.join(dist, "blender"))
         print(f"blender  {size_mb(os.path.join(dist, 'blender')):7.0f} MB  (from {os.path.dirname(blender)})")
